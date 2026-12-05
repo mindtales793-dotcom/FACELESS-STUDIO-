@@ -7,6 +7,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -40,6 +41,12 @@ def clean_env(monkeypatch):
     ai_providers.reset_state()
     yield
     ai_providers.reset_state()
+
+
+def need_ffmpeg():
+    """O CI do repositório não instala FFmpeg: esses testes são pulados lá, como os demais que dependem dele."""
+    if not shutil.which("ffmpeg"):
+        pytest.skip("FFmpeg não instalado")
 
 
 class Reply:
@@ -124,6 +131,7 @@ def test_miniatura_de_endereco_interno_nao_e_baixada():
 
 
 def test_quadros_de_video_viram_uma_tira(tmp_path):
+    need_ffmpeg()
     frame = tmp_path / "a.jpg"
     subprocess.run([store.ffmpeg_path(), "-v", "error", "-y", "-f", "lavfi", "-i", "color=red:s=640x360", "-frames:v", "1", str(frame)], check=True)
     data, mime = ai_director.compose_preview([frame.read_bytes()] * 3)
@@ -146,6 +154,7 @@ PLANS = {"cenas": [
 
 @pytest.fixture
 def project(monkeypatch, tmp_path):
+    need_ffmpeg()
     monkeypatch.setattr(store, "DATA_DIR", tmp_path)
     monkeypatch.setattr(main, "DATA_DIR", tmp_path)
     monkeypatch.setenv("GEMINI_API_KEY", "AIzaTesteValido123456")
