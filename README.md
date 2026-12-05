@@ -72,6 +72,14 @@ Nas cenas: copiar o prompt, **Gerar no Flow**, baixar todos os prompts (`cena_00
 
 **Limites:** as cotas gratuitas mudam e podem acabar em vídeos longos; a nota é um julgamento de IA, então revise antes de publicar; fora do Pexels, o vídeo é avaliado pela miniatura. Variáveis de ajuste no `.env.example`.
 
+### YouTube
+Marque a fonte **YouTube** e escolha, no Diretor de IA, o que fazer quando os bancos não resolvem:
+- **Achar o trecho e esperar confirmação** (padrão): busca candidatos, confere quadros reais, o Gemini assiste ao vídeo e marca o segundo certo. Você assiste, confirma que pode usar e o app importa o clipe (até 10 s) e um quadro.
+- **Importar sozinho só Creative Commons:** importa automaticamente apenas quando os metadados do vídeo informam licença Creative Commons (CC BY). Credite o canal e o link (aparecem na lista de créditos). Os demais ficam como sugestão.
+- **Não procurar.**
+
+**Atenção:** os Termos de Serviço do YouTube restringem baixar vídeos fora dos recursos da própria plataforma, mesmo em Creative Commons, e quem reenvia vídeo alheio pode marcar uma licença errada. Confira antes de publicar. Assistir pelo link é um recurso em prévia do Gemini (somente vídeos públicos; até 8 h por dia no plano grátis). Se o download falhar, atualize o `yt-dlp` (`pip install -U "yt-dlp[default]"`) e instale o Deno (`winget install DenoLand.Deno`).
+
 ## Fila de montagem e lote
 As montagens entram numa **fila global** e rodam uma por vez (`MAX_CONCURRENT_RENDERS`, padrão 1), para não travar o computador. Quem espera fica em "Montagem na fila" e pode ser cancelado. O piloto automático usa a mesma fila.
 - `POST /api/projects/render-batch` enfileira vários projetos de uma vez (sem corpo = todos os que estão prontos para montar; ou `{"ids": [...]}`) e devolve o que entrou e o que foi ignorado, com o motivo.

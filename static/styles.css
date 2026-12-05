@@ -503,3 +503,6 @@ details.fold .fold-body{padding:18px}
 .opt.rej img { opacity: .38; filter: grayscale(.7); }
 .scene-tools { flex-wrap: wrap; }
 #bulkUpload { display: none; }
+.yt-found-box { border: 1px solid var(--cyan); border-radius: 8px; padding: 8px 10px; font-size: 12px; display: grid; gap: 6px; }
+.yt-found-box p { margin: 0; color: var(--muted); overflow-wrap: anywhere; }
+.opt.yt-found { outline: 2px solid var(--cyan); outline-offset: -2px; }

@@ -49,6 +49,7 @@ import providers
 import project_config
 import scene_planner
 import styles
+import youtube_director
 import youtube_mgr
 from capcut import build_capcut_package
 import capcut_draft
@@ -125,6 +126,9 @@ def normalize_settings(raw: dict[str, Any] | None, base: dict[str, Any] | None =
     if out["missing_action"] not in media_pipeline.MISSING_ACTIONS:
         out["missing_action"] = "prompt"
     out["max_generations"] = int(_num(raw.get("max_generations", cur.get("max_generations", 10)), 0, 200, 10))
+    out["youtube_mode"] = raw.get("youtube_mode", cur.get("youtube_mode", "suggest"))
+    if out["youtube_mode"] not in youtube_director.MODES:
+        out["youtube_mode"] = "suggest"
     out["per_source"] = int(_num(raw.get("per_source", cur.get("per_source", 3)), 1, 8, 3))
     # Limite global de consultas aos bancos por cena (cada fonte x consulta conta como uma).
     out["max_search_requests"] = int(_num(raw.get("max_search_requests", cur.get("max_search_requests", 12)), 1, 24, 12))
@@ -231,7 +235,9 @@ def _search_with_director(pid: str, T: Tracker, settings: dict[str, Any], only_i
         auto_pick(chosen, settings["media_pref"], settings["ratio"], settings.get("video_percent", 50))
         s["scenes_rev"] = int(s.get("scenes_rev", 0)) + 1
     patch_state(pid, pick)
-    gaps = sum(1 for sc in read_state(pid)["scenes"] if not media_pipeline.has_media(sc))
+    current = read_state(pid)["scenes"]
+    gaps = sum(1 for sc in current if not media_pipeline.has_media(sc))
+    waiting = sum(1 for sc in current if not media_pipeline.has_media(sc) and youtube_director.pending_suggestion(sc))
     T.update(stage="search", status="done", progress=100,
              detail=f"{totals['approved']} aprovadas pela IA · {totals['generated']} geradas · {gaps} faltando",
              log="Busca concluída.", level="warn" if gaps else "info")
@@ -243,6 +249,8 @@ def _search_with_director(pid: str, T: Tracker, settings: dict[str, Any], only_i
         return
     message = (f"{gaps} cenas sem mídia aprovada. Use o prompt de cada cena (ou Baixar prompts / Gerar faltantes), envie arquivos, ou monte assim mesmo."
                if gaps else "Cenas prontas. Revise e inicie a montagem.")
+    if waiting:
+        message = f"{waiting} cenas têm um trecho do YouTube esperando sua confirmação. {message}"
     T.update(stage="review", status="waiting", detail=message[:200], overall=100, message=message, log=message, level="warn" if gaps else "info")
     patch_state(pid, lambda s: s.update({"status": "ready"}))
 
@@ -1219,7 +1227,7 @@ def media_library_search_route(body: MediaLibrarySearchBody):
 def media_youtube_frame_route(body: MediaYouTubeFrameBody):
     """Extrai um quadro real de um vídeo do YouTube para a Biblioteca de Mídia.
 
-    A capa do vídeo não serve como quadro: o OpenRouter localiza o momento que
+    A capa do vídeo não serve como quadro: uma IA gratuita localiza o momento que
     corresponde ao trecho do roteiro, o yt-dlp baixa apenas esse trecho e o
     FFmpeg retira um quadro do próprio material filmado. Se o OpenRouter não
     estiver disponível (sem crédito na cota gratuita), extrai um quadro real
@@ -1240,7 +1248,7 @@ def media_youtube_frame_route(body: MediaYouTubeFrameBody):
             settings = read_state(body.project_id).get("settings") or {}
         except Exception:
             settings = {}
-    model = settings.get("openrouter_vision_model") or settings.get("openrouter_model") or "google/gemini-2.5-flash"
+    model = settings.get("openrouter_vision_model") or settings.get("openrouter_model") or "openrouter/free"
     try:
         max_seconds = max(2, min(10, int(body.max_seconds or settings.get("max_video_seconds", 8))))
     except (TypeError, ValueError):
@@ -1264,7 +1272,7 @@ def media_youtube_frame_route(body: MediaYouTubeFrameBody):
         if not source_duration or source_duration <= 0:
             raise HTTPException(
                 status_code=502,
-                detail="OpenRouter não conseguiu localizar o trecho no vídeo (" + openrouter_error + ") e não foi possível ler a duração do vídeo para extrair um quadro de fallback.",
+                detail="A IA não conseguiu localizar o trecho no vídeo (" + openrouter_error + ") e não foi possível ler a duração do vídeo para extrair um quadro de fallback.",
             )
         # Fallback: quadro em ~30% do vídeo (evita início com logos/títulos).
         start_seconds = max(0.0, min(source_duration * 0.30, source_duration - 1.0))
@@ -1284,7 +1292,7 @@ def media_youtube_frame_route(body: MediaYouTubeFrameBody):
             "frame_seconds": round(start_seconds + duration / 2, 3),
             "frame_offset_seconds": round(duration / 2, 3),
             "confidence": 0.0,
-            "reason": "OpenRouter indisponível (" + openrouter_error + "); quadro extraído do meio do trecho como fallback.",
+            "reason": "IA indisponível (" + openrouter_error + "); quadro extraído do meio do trecho como fallback.",
             "visual_summary": "Quadro de fallback extraído do próprio vídeo.",
             "model": "fallback",
             "fallback": True,
@@ -1391,7 +1399,7 @@ def youtube_search_route(body: YouTubeSearchBody):
 
 
 @app.post("/api/youtube/download")
-async def youtube_download_route(body: YouTubeDownloadBody):
+def youtube_download_route(body: YouTubeDownloadBody):
     url = body.url.strip()
     if not url:
         raise HTTPException(status_code=400, detail="Informe a URL ou link do vídeo do YouTube.")
@@ -1401,100 +1409,38 @@ async def youtube_download_route(body: YouTubeDownloadBody):
         raise HTTPException(status_code=400, detail="A extração sincronizada precisa ser iniciada dentro de uma cena do projeto.")
 
     state = read_state(body.project_id)
-    folder = project_dir(body.project_id)
     scene = _find_scene(state, body.scene_id)
     settings = state.get("settings") or {}
     max_seconds = max(1, min(10, int(settings.get("max_video_seconds", 10))))
-    try:
-        scene_index = next(i for i, item in enumerate(state.get("scenes", [])) if item.get("id") == body.scene_id)
-    except StopIteration:
-        scene_index = 0
-    context = _scene_search_context(state.get("scenes", []), scene_index, state.get("script_text", ""))
-    model = settings.get("openrouter_vision_model") or settings.get("openrouter_model") or "google/gemini-2.5-flash"
-
-    try:
-        match = youtube_mgr.locate_youtube_moment(
-            url, str(scene.get("text") or ""), model=model,
-            max_seconds=max_seconds, context=context,
-            fallback_models=(
-                ["google/gemini-2.5-flash", "openrouter/free"]
-                if model not in ("google/gemini-2.5-flash", "openrouter/free")
-                else []
-            ),
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"OpenRouter não conseguiu localizar a cena: {str(exc)[:220]}")
-
-    uploads = folder / "uploads"
-    uploads.mkdir(exist_ok=True)
-    name = f"yt_scene_{uuid.uuid4().hex[:10]}.mp4"
-    thumb_name = f"yt_scene_{uuid.uuid4().hex[:10]}.jpg"
-    dest = uploads / name
-    thumb = uploads / thumb_name
-    ffmpeg = ffmpeg_path()
-    try:
-        youtube_mgr.download_youtube_clip(
-            url, dest, match["start_seconds"], match["duration"], max_duration=max_seconds,
-        )
-        info = probe_media(dest)
-        if not ffmpeg or not Path(ffmpeg).exists():
-            raise RuntimeError("FFmpeg não está disponível para extrair o quadro do trecho.")
-        clip_duration = float(info.get("duration") or 0)
+    video_id = youtube_mgr.extract_video_id(url)
+    found = next((o for o in scene.get("options", [])
+                  if o.get("yt_match") and o["yt_match"].get("video_id") == video_id), None)
+    channel, cc = "YouTube", False
+    if found:  # o Diretor de IA já assistiu a este vídeo: não gasta cota de novo
+        match = dict(found["yt_match"])
+        match["duration"] = min(float(match["duration"]), max_seconds)
+        channel, cc = found.get("photographer") or channel, bool(found.get("youtube_cc"))
+    else:
+        scene_index = next((i for i, item in enumerate(state.get("scenes", [])) if item.get("id") == body.scene_id), 0)
+        context = _scene_search_context(state.get("scenes", []), scene_index, state.get("script_text", ""))
         try:
-            requested_frame_time = float(match.get("frame_offset_seconds", clip_duration / 2))
-        except (TypeError, ValueError):
-            requested_frame_time = clip_duration / 2
-        frame_time = max(0.0, min(max(0.0, clip_duration - 0.05), requested_frame_time))
-        subprocess.run(
-            [str(ffmpeg), "-y", "-ss", f"{frame_time:.3f}", "-i", str(dest),
-             "-vf", "scale=640:-2", "-frames:v", "1", "-q:v", "2", str(thumb)],
-            capture_output=True, text=True, timeout=90, check=True,
-        )
-        if not thumb.exists() or thumb.stat().st_size < 1024:
-            raise RuntimeError("O FFmpeg não conseguiu salvar o quadro do trecho escolhido.")
+            match = youtube_mgr.locate_youtube_moment(
+                url, str(scene.get("text") or ""), model=settings.get("openrouter_vision_model"),
+                max_seconds=max_seconds, context=context, visual=str(scene.get("visual_description") or ""),
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"A IA não conseguiu localizar a cena: {str(exc)[:220]}")
+        try:
+            info = youtube_mgr.youtube_video_info(url)
+            channel, cc = info["channel"], info["cc"]
+        except Exception:
+            pass  # sem metadados, o crédito fica genérico
 
-        preview_url = f"/api/projects/{body.project_id}/files/{thumb_name}"
-        score = round(float(match.get("confidence") or 0) * 100)
-        common = {
-            "source_url": match["url"], "photographer": "YouTube",
-            "license": "Importado após confirmação de autorização pelo usuário; confira os termos da fonte.",
-            "thumbnail": preview_url, "width": info.get("width"), "height": info.get("height"),
-            "duration": clip_duration, "source_start_seconds": match["start_seconds"],
-            "source_end_seconds": match["end_seconds"], "media_match_score": score,
-            "media_match_reason": match.get("reason") or match.get("visual_summary") or "Trecho localizado pelo OpenRouter.",
-        }
-        video_option = {
-            **common, "id": name, "provider": "YouTube · trecho localizado",
-            "media_type": "video", "download_url": match["url"], "local_file": f"uploads/{name}",
-        }
-        frame_option = {
-            **common, "id": thumb_name, "provider": "YouTube · quadro extraído",
-            "media_type": "image", "download_url": "", "local_file": f"uploads/{thumb_name}",
-            "duration": None,
-        }
-
-        def save_match(s: dict[str, Any]) -> None:
-            sc = _find_scene(s, body.scene_id)
-            sc["options"] = [video_option, frame_option] + [
-                item for item in sc.get("options", [])
-                if not (item.get("provider", "").startswith("YouTube") and item.get("preview_only"))
-            ]
-            # Se o projeto prefere imagens, inicia pelo quadro extraído; caso contrário, pelo clipe.
-            sc["selected"] = 1 if settings.get("media_pref") == "image" else 0
-            sc["status"] = "found"
-            sc["youtube_match"] = match
-            s["scenes_rev"] = int(s.get("scenes_rev", 0)) + 1
-
-        updated = patch_state(body.project_id, save_match)
-        return {
-            "scene": _find_scene(updated, body.scene_id),
-            "option": video_option,
-            "frame_option": frame_option,
-            "match": match,
-        }
+    license_text = "Importado após confirmação de autorização pelo usuário; " + (
+        youtube_director.LICENSE_CC if cc else "confira os termos da fonte.")
+    try:
+        return youtube_director.import_clip(body.project_id, body.scene_id, match["url"], match, license_text, channel)
     except Exception as exc:
-        dest.unlink(missing_ok=True)
-        thumb.unlink(missing_ok=True)
         raise HTTPException(status_code=500, detail=f"Falha ao recortar/importar o trecho autorizado: {str(exc)[:220]}")
 
 
@@ -3873,8 +3819,7 @@ def robust_auto_media_task(pid: str) -> None:
                 try:
                     match = youtube_mgr.locate_youtube_moment(
                         yt_url, script_text,
-                        model=settings.get("openrouter_vision_model") or settings.get("openrouter_model")
-                        or "google/gemini-2.5-flash",
+                        model=settings.get("openrouter_vision_model") or "openrouter/free",
                         max_seconds=settings.get("max_video_seconds", 8),
                     )
 

@@ -17,6 +17,7 @@ import ai_providers
 import flow
 import flow_agent_client
 import providers
+import youtube_director
 from scenes import assign_media_targets
 from store import Tracker, ffmpeg_path, patch_state, probe_media, project_dir, read_state
 
@@ -291,8 +292,9 @@ def generate_for_scene(pid: str, scene_id: str, kind: str) -> dict[str, Any]:
     return option
 
 
-def generate_missing(pid: str, kind: str, T: Tracker, limit: int) -> dict[str, Any]:
-    gaps = [(i, s["id"]) for i, s in enumerate(read_state(pid)["scenes"]) if not has_media(s)]
+def generate_missing(pid: str, kind: str, T: Tracker, limit: int, keep_suggested: bool = False) -> dict[str, Any]:
+    gaps = [(i, s["id"]) for i, s in enumerate(read_state(pid)["scenes"])
+            if not has_media(s) and not (keep_suggested and youtube_director.pending_suggestion(s))]
     if not gaps:
         return {"generated": 0, "remaining": 0}
     ok, engine = auto_engine()
@@ -388,16 +390,22 @@ def run(pid: str, T: Tracker, only_ids: set[str] | None = None) -> dict[str, Any
         T.update(stage="search", status="running", detail=f"{done} de {len(targets)} cenas",
                  progress=int(100 * done / len(targets)), message=f"Buscando e conferindo mídia: cena {done} de {len(targets)}")
 
+    # YouTube antes de gerar: mídia real tem prioridade sobre IA generativa.
+    youtube = youtube_director.run(pid, T, target_ids, bible)
+    totals.update({"youtube_imported": youtube["imported"], "youtube_suggested": youtube["suggested"]})
+
     totals["generated"] = 0
     action = settings.get("missing_action", "prompt")
     if action.startswith("flow_"):
-        made = generate_missing(pid, "video" if action == "flow_video" else "image", T, int(settings.get("max_generations", 10)))
+        made = generate_missing(pid, "video" if action == "flow_video" else "image", T, int(settings.get("max_generations", 10)), keep_suggested=True)
         totals["generated"] = made["generated"]
     current = read_state(pid)["scenes"]
     totals["gaps"] = sum(1 for s in current if s["id"] in target_ids and not has_media(s))
     T.log(
         f"Resumo: {totals['approved']} cenas aprovadas pela IA, {totals['unverified']} sem conferência, "
-        f"{totals['generated']} geradas no Flow, {totals['gaps']} faltando (prompt pronto).",
+        f"{totals['youtube_imported']} importadas do YouTube (Creative Commons), "
+        f"{totals['youtube_suggested']} com trecho do YouTube para você confirmar, "
+        f"{totals['generated']} geradas no Flow, {totals['gaps']} sem mídia.",
         "warn" if totals["gaps"] else "info", stage="search",
     )
     return totals

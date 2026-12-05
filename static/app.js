@@ -114,7 +114,7 @@ function defaultCfg() {
   const t = S.catalog.templates[0];
   return {
     ratio: t.ratio, quality: '720p', sources, media_pref: 'mixed', video_percent: 50, max_video_seconds: 10,
-    semantic_scene_grouping: true, stock_only: true, ai_director: true, ai_min_score: 70, missing_action: 'prompt', max_generations: 10, per_source: 3, max_search_requests: 12, pacing: t.pacing, search_lang: 'auto', query_extra: '',
+    semantic_scene_grouping: true, stock_only: true, ai_director: true, ai_min_score: 70, missing_action: 'prompt', max_generations: 10, youtube_mode: 'suggest', per_source: 3, max_search_requests: 12, pacing: t.pacing, search_lang: 'auto', query_extra: '',
     template: t.id, style: {}, autopilot: false, auto_capcut: false,
     audio: { music_id: null, music_volume: t.audio.music_volume, narration_volume: 1, ducking: true, duck_level: 'medium', fade_in: 2, fade_out: 3, loop: true, normalize: false },
   };
@@ -279,7 +279,7 @@ const PANES = {
         </div>
         <p class="hint" style="margin-top:10px">Esses botões abrem uma pesquisa externa limitada ao domínio de cada banco. A maioria não oferece API pública; por isso, o app não baixa nem copia arquivos automaticamente dessas páginas. Confira a licença antes de usar.</p>
       </div>
-      <p class="hint" style="margin-top:14px">YouTube também funciona como banco de candidatos. O OpenRouter localiza o momento que combina com a fala do SRT, recorta até ${cfg.max_video_seconds || 10} s e salva o vídeo e um quadro do mesmo trecho. A importação exige confirmação de licença/autorização; o app não verifica direitos automaticamente.</p>
+      <p class="hint" style="margin-top:14px">YouTube também funciona como banco de candidatos. A IA gratuita localiza o momento que combina com a fala do SRT, recorta até ${cfg.max_video_seconds || 10} s e salva o vídeo e um quadro do mesmo trecho. A importação exige confirmação de licença/autorização; o app não verifica direitos automaticamente.</p>
       <p class="hint" style="margin-top:8px"><b>Busca inteligente:</b> o robô traduz o conceito da cena, gera variações de termos e ordena os resultados por relevância, qualidade e popularidade. As consultas ficam em cache por 24 h para economizar chamadas.</p>
     </div>
     <div class="card">
@@ -304,6 +304,7 @@ const PANES = {
         ${slider(ctx, 'ai_min_score', 'Nota mínima para aprovar uma mídia', 50, 95, 5, 'int', '70 é equilibrado. Acima de 80 fica muito rigoroso e sobram mais cenas para gerar.')}
         <label class="field"><span>Quando não achar nada que combine</span><select data-bind="missing_action">${[['prompt', 'Deixar o prompt pronto (grátis)'], ['best', 'Usar a melhor disponível (nota 40+)'], ['flow_image', 'Gerar imagem no Flow automaticamente'], ['flow_video', 'Gerar vídeo no Flow automaticamente']].map(([v, l]) => `<option value="${v}" ${(cfg.missing_action || 'prompt') === v ? 'selected' : ''}>${l}</option>`).join('')}</select><small>A geração automática usa o Flow Agent (aba Flow AI) e consome créditos da sua conta Flow.</small></label>
         ${slider(ctx, 'max_generations', 'Máximo de gerações no Flow por execução', 0, 100, 1, 'int', 'Trava para não gastar todos os créditos de uma vez.')}
+        <label class="field"><span>YouTube, quando os bancos não resolvem</span><select data-bind="youtube_mode">${[['suggest', 'Achar o trecho e esperar minha confirmação'], ['cc_auto', 'Importar sozinho só Creative Commons'], ['off', 'Não procurar no YouTube']].map(([v, l]) => `<option value="${v}" ${(cfg.youtube_mode || 'suggest') === v ? 'selected' : ''}>${l}</option>`).join('')}</select><small>Precisa da fonte YouTube marcada acima. A IA assiste ao vídeo e marca o segundo certo. Confira a licença antes de publicar.</small></label>
       </div>
     </div>`;
 
@@ -1977,7 +1978,7 @@ function sceneHtml(s, i, p) {
   const gen = s.gen || {}, flowOk = !stockOnly && S.catalog.flow.ready;
   const img = o && o.thumbnail ? `<img loading="lazy" referrerpolicy="no-referrer" alt="" src="${esc(o.thumbnail)}" onerror="this.style.display='none'">` : ic('image');
   const strip = opts.map((x, k) => x.preview_only && String(x.provider || '').startsWith('YouTube')
-    ? `<button type="button" class="opt" data-match-youtube data-yturl="${esc(x.download_url || x.source_url || '')}" title="Analisar vídeo e localizar o trecho que combina com esta fala"><img loading="lazy" referrerpolicy="no-referrer" alt="" src="${esc(x.thumbnail || '')}" onerror="this.style.opacity=0"><i>ANALISAR</i></button>`
+    ? `<button type="button" class="opt ${x.yt_match ? 'yt-found' : ''}" data-match-youtube data-yturl="${esc(x.download_url || x.source_url || '')}" title="${esc(x.yt_match ? `Trecho encontrado em ${fmtTime(x.yt_match.start_seconds)}. Clique para confirmar e importar.` : 'Analisar vídeo e localizar o trecho que combina com esta fala')}"><img loading="lazy" referrerpolicy="no-referrer" alt="" src="${esc(x.thumbnail || '')}" onerror="this.style.opacity=0"><i>${x.yt_match ? `▶ ${fmtTime(x.yt_match.start_seconds)}` : 'ANALISAR'}</i></button>`
     : `<button type="button" class="opt ${k === sel ? 'on' : ''} ${x.media_match_status === 'rejected' ? 'rej' : ''}" data-pick="${k}" title="${esc(`${x.provider} · ${x.photographer || ''}${x.media_match_score != null ? ' · IA ' + x.media_match_score + '%' : ''}`)}"><img loading="lazy" referrerpolicy="no-referrer" alt="" src="${esc(x.thumbnail || '')}" onerror="this.style.opacity=0"><i>${x.media_type === 'video' ? '▶' : 'FOTO'}${x.media_match_score != null ? ' ' + x.media_match_score + '%' : ''}</i></button>`).join('');
   const line = o ? `<div class="src-line"><span>${esc(o.provider)}</span>${o.photographer ? `<span>· ${esc(o.photographer)}</span>` : ''}${o.license ? `<span>· ${esc(o.license)}</span>` : ''}${o.source_url ? `<a href="${esc(o.source_url)}" target="_blank" rel="noopener">origem ${ic('link')}</a>` : ''}</div>` : '';
   const matchInfo = o && o.media_match_score != null ? `<small class="hint"><b>Compatibilidade visual da IA: ${Math.round(Number(o.media_match_score))}%</b>${o.media_match_reason ? ` · ${esc(o.media_match_reason)}` : ''}</small>` : '';
@@ -1986,6 +1987,8 @@ function sceneHtml(s, i, p) {
   const gap = s.status === 'needs_prompt' || (!opts.length && s.status === 'empty');
   const promptRow = (kind, text) => text ? `<div class="prompt-row"><b>${kind === 'video' ? 'Vídeo' : 'Imagem'}</b><p>${esc(text)}</p><div class="row"><button type="button" class="btn ghost small" data-act2="copy-prompt" data-kind="${kind}">Copiar</button>${S.catalog.flow.ready ? `<button type="button" class="btn ghost small" data-act2="gen-prompt" data-kind="${kind}">${ic('spark')} Gerar no Flow</button>` : ''}</div></div>` : '';
   const promptBox = (s.prompt_image || s.prompt_video) ? `<details class="prompt-box ${gap ? 'gap' : ''}" ${gap ? 'open' : ''}><summary>${gap ? 'Sem mídia aprovada · prompt pronto' : 'Prompt para gerar com IA'}</summary>${promptRow('image', s.prompt_image)}${promptRow('video', s.prompt_video)}</details>` : '';
+  const found = opts.find(x => x.media_match_status === 'youtube_suggestion' && x.yt_match);
+  const ytFound = found ? `<div class="yt-found-box"><b>${ic('film')} Trecho encontrado no YouTube · ${fmtTime(found.yt_match.start_seconds)} a ${fmtTime(Math.ceil(found.yt_match.end_seconds))} · IA ${Math.round(Number(found.media_match_score || 0))}%</b><p>${esc(found.title || '')} · ${esc(found.photographer || '')}</p><p>${esc(found.media_match_reason || '')}</p><p>${esc(found.license || '')}</p><div class="row"><a class="btn ghost small" target="_blank" rel="noopener" href="https://www.youtube.com/watch?v=${encodeURIComponent(found.yt_match.video_id)}&t=${Math.floor(found.yt_match.start_seconds)}s">Assistir ao trecho</a><button type="button" class="btn primary small" data-match-youtube data-yturl="${esc(found.download_url)}">Usar este trecho</button></div></div>` : '';
   const visualInfo = s.visual_description ? `<small class="hint"><b>Deve aparecer:</b> ${esc(s.visual_description)}</small>` : '';
   const searchUsageInfo = s.search_usage ? `<small class="hint">Consultas aos bancos: ${Number(s.search_usage.requests || 0)}/${Number(s.search_usage.limit || 0)}${s.search_usage.limit_reached ? ' · limite atingido' : ''}</small>` : '';
   const open = S.genOpen[s.id];
@@ -2019,7 +2022,7 @@ function sceneHtml(s, i, p) {
   <div class="scene-body"><div class="scene-text">${esc(s.text)}</div>${visualInfo}
   <div class="q-row"><input type="text" data-q value="${esc(s.query || '')}" maxlength="160" title="Termos de busca"><button type="button" class="mini" data-act2="research" title="Buscar de novo">${ic('search')}</button></div>
   ${opts.length ? `<div class="opt-strip">${strip}</div>${line}${matchInfo}${verificationInfo}` : `<div class="scene-empty">Nenhuma mídia compatível foi encontrada. Mude a busca, escolha outras fontes ou envie um arquivo.${esc(rejectedInfo)}</div>`}
-  ${promptBox}${searchUsageInfo}
+  ${ytFound}${promptBox}${searchUsageInfo}
   ${(s.search_notes || []).length ? `<small class="hint">${esc(s.search_notes.join(' · '))}</small>` : ''}
   <div class="scene-actions"><label class="btn ghost upl">${ic('upload')} Meu arquivo<input type="file" data-upload accept=".jpg,.jpeg,.png,.webp,.mp4,.mov,.webm,.m4v"></label>${flowOk ? `<button type="button" class="btn ghost" data-act2="gen">${ic('spark')} Gerar com IA</button>` : ''}<button type="button" class="btn ghost" data-act2="yt">${ic('film')} YouTube</button></div>
   ${ytBox}${genBox}${genMsg}</div></article>`;
@@ -2041,10 +2044,10 @@ $('#sceneGrid').addEventListener('click', async e => {
   try {
     if (ytm) {
       const url = ytm.dataset.yturl;
-      if (!url || !window.confirm("Você confirma que é dono deste vídeo ou possui licença/permissão expressa para reutilizá-lo? O OpenRouter vai analisar a linha do tempo, localizar o trecho que combina com a fala atual do SRT e importar um clipe de até dez segundos, além de salvar um quadro do mesmo trecho. O aplicativo não verifica a licença automaticamente.")) return;
+      if (!url || !window.confirm("Você confirma que é dono deste vídeo ou possui licença/permissão expressa para reutilizá-lo? A IA gratuita vai localizar o trecho que combina com a fala atual do SRT (se ainda não localizou) e o app vai importar um clipe de até dez segundos, além de salvar um quadro do mesmo trecho. O aplicativo não verifica a licença automaticamente.")) return;
       ytm.disabled = true;
       try {
-        toast('OpenRouter analisando a linha do tempo do YouTube…');
+        toast('Importando o trecho do YouTube…');
         const res = await jpost('/api/youtube/download', { url, project_id: id, scene_id: sid, rights_confirmed: true });
         delete S.ytOpen[sid]; replaceScene(res.scene);
         toast('Trecho sincronizado importado: vídeo de até ' + Number(res.match?.duration || 0).toFixed(1) + ' s + quadro.');
@@ -2079,7 +2082,7 @@ $('#sceneGrid').addEventListener('click', async e => {
     } else if (a2 && a2.dataset.act2 === 'extract-yt') {
       const inp = $('[data-ytinput]', card); const url = (inp ? inp.value : '').trim();
       if (!url) return toast('Informe a URL do vídeo do YouTube.');
-      if (!window.confirm("Você confirma que é dono deste vídeo ou possui licença/permissão expressa para reutilizá-lo? O OpenRouter vai analisar a linha do tempo, localizar o trecho que combina com a fala atual do SRT e importar um clipe de até dez segundos, além de salvar um quadro do mesmo trecho. O aplicativo não verifica a licença automaticamente.")) return;
+      if (!window.confirm("Você confirma que é dono deste vídeo ou possui licença/permissão expressa para reutilizá-lo? A IA gratuita vai localizar o trecho que combina com a fala atual do SRT (se ainda não localizou) e o app vai importar um clipe de até dez segundos, além de salvar um quadro do mesmo trecho. O aplicativo não verifica a licença automaticamente.")) return;
       a2.disabled = true; a2.innerHTML = '<span class="spin"></span> Analisando…';
       try {
         const res = await jpost('/api/youtube/download', { url, project_id: id, scene_id: sid, rights_confirmed: true });
@@ -2088,7 +2091,7 @@ $('#sceneGrid').addEventListener('click', async e => {
       } catch (err) { toast(err.message); a2.disabled = false; a2.innerHTML = `${ic('scan-search')} Analisar e recortar trecho`; }
     } else if (a2 && a2.dataset.act2 === 'extract-yt-pick') {
       const url = a2.dataset.yturl; if (!url) return;
-      if (!window.confirm("Você confirma que é dono deste vídeo ou possui licença/permissão expressa para reutilizá-lo? O OpenRouter vai analisar a linha do tempo, localizar o trecho que combina com a fala atual do SRT e importar um clipe de até dez segundos, além de salvar um quadro do mesmo trecho. O aplicativo não verifica a licença automaticamente.")) return;
+      if (!window.confirm("Você confirma que é dono deste vídeo ou possui licença/permissão expressa para reutilizá-lo? A IA gratuita vai localizar o trecho que combina com a fala atual do SRT (se ainda não localizou) e o app vai importar um clipe de até dez segundos, além de salvar um quadro do mesmo trecho. O aplicativo não verifica a licença automaticamente.")) return;
       a2.disabled = true;
       try {
         const res = await jpost('/api/youtube/download', { url, project_id: id, scene_id: sid, rights_confirmed: true });

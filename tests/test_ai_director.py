@@ -17,7 +17,8 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-MODULES = ("ai_director", "ai_providers", "flow_agent_client", "main", "media_pipeline", "providers", "store", "scenes")
+MODULES = ("ai_director", "ai_providers", "flow_agent_client", "main", "media_pipeline", "providers", "store", "scenes",
+           "youtube_director", "youtube_mgr")
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -295,3 +296,129 @@ def test_sem_nenhuma_ia_ainda_busca_e_gera_prompt(project, monkeypatch):
     assert all(s["status"] == "found" and s["prompt_image"] for s in state["scenes"])
     assert state["scenes"][0]["media_verification"]["status"] == "skipped"
     assert media_pipeline.has_media(state["scenes"][0])
+
+
+# ------------------------------------------------------------------ YouTube
+
+CC_ID, STD_ID = "ccccccccccc", "sssssssssss"
+
+
+@pytest.fixture
+def youtube(project, monkeypatch):
+    """Bancos não acham o dragão; o YouTube tem um vídeo Creative Commons e um comum."""
+    client, create, _, _, photo, tmp_path = project
+    log = {"searches": [], "watched": [], "downloads": [], "flow": []}
+    state = {"cc": True}
+    bank_request = ai_providers._request
+
+    def request(provider, model, key, system, parts, max_tokens):
+        video = next((p["youtube"] for p in parts if "youtube" in p), None)
+        if video:
+            log["watched"].append(video)
+            return gemini_ok({"match": True, "start_seconds": 12, "end_seconds": 18, "confidence": 0.9, "reason": "dragão visível"})
+        return bank_request(provider, model, key, system, parts, max_tokens)
+    monkeypatch.setattr(ai_providers, "_request", request)
+
+    def search(query, per=4, orientation="landscape", add_broll_terms=True, cc_only=False):
+        log["searches"].append((query, cc_only))
+        vid = CC_ID if cc_only else STD_ID
+        if cc_only and not state["cc"]:
+            return []
+        url = f"https://www.youtube.com/watch?v={vid}"
+        return [{"id": f"yt_{vid}", "video_id": vid, "provider": "YouTube", "media_type": "video", "download_url": url,
+                 "source_url": url, "title": f"tower footage {vid}", "duration": 60, "preview_only": True,
+                 "thumbnail": f"https://x.test/{vid}.jpg", "youtube_cc_hint": cc_only}]
+    monkeypatch.setattr(youtube_mgr, "youtube_search", search)
+    monkeypatch.setattr(youtube_mgr, "youtube_video_info", lambda url: {
+        "video_id": url[-11:], "duration": 60.0, "cc": url.endswith(CC_ID), "channel": "Canal X", "title": "t",
+        "license": "Creative Commons Attribution license (reuse allowed)" if url.endswith(CC_ID) else ""})
+
+    def download(url, dest, start, length, max_duration=10):
+        log["downloads"].append((url, start, length))
+        subprocess.run([store.ffmpeg_path(), "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:d=2",
+                        "-pix_fmt", "yuv420p", str(dest)], check=True)
+        return dest
+    monkeypatch.setattr(youtube_mgr, "download_youtube_clip", download)
+
+    def make(**settings):
+        return create(sources=["wikimedia_image", "youtube_video"], **settings)
+    return client, make, log, state, photo
+
+
+def test_youtube_sugere_trecho_e_so_importa_com_confirmacao(youtube, monkeypatch):
+    client, make, log, _, photo = youtube
+    monkeypatch.setattr(flow_agent_client, "enabled", lambda: True)
+    monkeypatch.setattr(flow_agent_client, "health", lambda *a, **k: {"status": "ok"})
+    monkeypatch.setattr(flow_agent_client, "_post", lambda *a: log["flow"].append(a) or {"files": [{"path": str(photo)}]})
+    pid = make(autopilot=True, missing_action="flow_image")
+    state = store.read_state(pid)
+    dragon = state["scenes"][2]
+    found = dragon["options"][0]
+    assert found["media_match_status"] == "youtube_suggestion" and found["yt_match"]["start_seconds"] == 12
+    assert dragon["selected"] == -1 and not media_pipeline.has_media(dragon) and state["status"] == "ready"
+    assert not log["downloads"] and not log["flow"]  # nada baixado e nenhum crédito gasto sem o usuário
+    assert len(log["watched"]) == 1  # só a cena que os bancos não resolveram
+
+    body = {"url": found["download_url"], "project_id": pid, "scene_id": dragon["id"]}
+    assert client.post("/api/youtube/download", json=body).status_code == 403
+    r = client.post("/api/youtube/download", json={**body, "rights_confirmed": True})
+    assert r.status_code == 200, r.text
+    scene = r.json()["scene"]
+    chosen = scene["options"][scene["selected"]]
+    assert chosen["local_file"] and chosen["photographer"] == "Canal X" and len(log["watched"]) == 1
+    assert log["downloads"][0][1:] == (12, 6)
+
+
+def test_youtube_automatico_importa_somente_creative_commons(youtube):
+    _, make, log, state, _ = youtube
+    dragon = store.read_state(make(youtube_mode="cc_auto"))["scenes"][2]
+    chosen = dragon["options"][dragon["selected"]]
+    assert chosen["local_file"] and "CC BY" in chosen["license"] and CC_ID in chosen["source_url"]
+    assert [d[0][-11:] for d in log["downloads"]] == [CC_ID]
+
+    state["cc"] = False
+    log["downloads"].clear()
+    dragon = store.read_state(make(youtube_mode="cc_auto"))["scenes"][2]
+    assert dragon["selected"] == -1 and dragon["options"][0]["media_match_status"] == "youtube_suggestion"
+    assert not log["downloads"]
+
+
+def test_youtube_desligado_nao_procura(youtube):
+    _, make, log, _, _ = youtube
+    make(youtube_mode="off")
+    assert not log["watched"] and not any(cc for _, cc in log["searches"])
+
+
+def test_gemini_assiste_pelo_link_e_erro_de_um_video_nao_pausa_imagens(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaTesteValido123456")
+    bodies = []
+
+    def post(url, **kwargs):
+        bodies.append(kwargs["json"])
+        has_video = any("fileData" in p for p in kwargs["json"]["contents"][0]["parts"])
+        return Reply(400, {}) if has_video else gemini_ok({"ok": 1})
+    monkeypatch.setattr(ai_providers.requests, "post", post)
+    with pytest.raises(ai_providers.AIUnavailable):
+        ai_providers.call_provider("gemini", "s", [{"youtube": "https://www.youtube.com/watch?v=abcdefghijk"}, {"text": "?"}], vision=True)
+    assert bodies[0]["contents"][0]["parts"][0] == {"fileData": {"fileUri": "https://www.youtube.com/watch?v=abcdefghijk"}}
+    assert bodies[0]["generationConfig"]["mediaResolution"] == "MEDIA_RESOLUTION_LOW"
+    assert ai_providers.call_provider("gemini", "s", [{"text": "oi"}], vision=True)[0] == {"ok": 1}
+
+
+def test_localizador_do_youtube_nunca_usa_modelo_pago(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-teste-valido-123456")
+    monkeypatch.setenv("OPENROUTER_VISION_MODEL", "google/gemini-2.5-flash")
+    used = []
+
+    class Answer(Reply):
+        def raise_for_status(self):
+            return None
+
+    def post(url, **kwargs):
+        used.append(kwargs["json"]["model"])
+        return Answer(402, {})
+    monkeypatch.setattr(youtube_mgr.requests, "post", post)
+    with pytest.raises(RuntimeError):
+        youtube_mgr.locate_youtube_moment("https://youtu.be/abcdefghijk", "uma fábrica", model="openai/gpt-4o",
+                                          fallback_models=["google/gemini-2.5-flash"], source_duration=60)
+    assert used == ["openrouter/free"]

@@ -1,6 +1,7 @@
 """IAs gratuitas usadas pelo Diretor de IA: Gemini (principal), Groq e OpenRouter free.
 
-Todas recebem texto e, opcionalmente, imagens, e devolvem um objeto JSON. A cadeia
+Todas recebem texto e, opcionalmente, imagens, e devolvem um objeto JSON (o Gemini
+também assiste a vídeos públicos do YouTube pelo link). A cadeia
 tenta o próximo modelo/provedor quando há limite de cota, modelo indisponível ou
 resposta inválida. Modelos pagos do OpenRouter nunca são usados aqui.
 """
@@ -127,18 +128,23 @@ def _request(provider: str, model: str, key: str, system: str, parts: list[dict[
     if provider == "gemini":
         gparts = [
             {"text": p["text"]} if "text" in p else
+            {"fileData": {"fileUri": p["youtube"]}} if "youtube" in p else
             {"inlineData": {"mimeType": p.get("mime", "image/jpeg"), "data": base64.b64encode(p["image"]).decode()}}
             for p in parts
         ]
+        config: dict[str, Any] = {"temperature": 0.2, "responseMimeType": "application/json", "maxOutputTokens": max_tokens}
+        video = any("youtube" in p for p in parts)
+        if video:
+            config["mediaResolution"] = "MEDIA_RESOLUTION_LOW"  # gasta bem menos cota
         return requests.post(
             GEMINI_URL.format(model=model),
             headers={"x-goog-api-key": key, "Content-Type": "application/json"},
             json={
                 "systemInstruction": {"parts": [{"text": system}]},
                 "contents": [{"role": "user", "parts": gparts}],
-                "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json", "maxOutputTokens": max_tokens},
+                "generationConfig": config,
             },
-            timeout=(15, 120),
+            timeout=(15, 240 if video else 120),
         )
     content: Any = [
         {"type": "text", "text": p["text"]} if "text" in p else
@@ -194,8 +200,11 @@ def call_provider(provider: str, system: str, parts: list[dict[str, Any]], *, vi
     if not key:
         raise AIUnavailable(f"{provider}: sem chave")
     errors: list[str] = []
+    # Vídeo tem cota própria: um limite de vídeo não pode pausar a conferência de imagens.
+    video = any("youtube" in p for p in parts)
     for model in models_for(provider, vision):
-        if _blocked(provider, model):
+        slot = f"{model}#video" if video else model
+        if _blocked(provider, slot):
             errors.append(f"{model}: pausado por cota/erro recente")
             continue
         for attempt in range(2):
@@ -204,7 +213,7 @@ def call_provider(provider: str, system: str, parts: list[dict[str, Any]], *, vi
                 response = _request(provider, model, key, system, parts, max_tokens)
             except requests.RequestException as exc:
                 errors.append(f"{model}: sem conexão ({type(exc).__name__})")
-                _block(provider, model, 60)
+                _block(provider, slot, 60)
                 break
             status = response.status_code
             if status == 429:
@@ -212,7 +221,7 @@ def call_provider(provider: str, system: str, parts: list[dict[str, Any]], *, vi
                 if attempt == 0 and not daily and delay <= 65:
                     _wait(delay + 1, check)
                     continue
-                _block(provider, model, 3600 if daily else 90)
+                _block(provider, slot, 3600 if daily else 90)
                 errors.append(f"{model}: cota gratuita {'diária ' if daily else ''}atingida")
                 break
             if status in (500, 502, 503, 504) and attempt == 0:
@@ -220,7 +229,9 @@ def call_provider(provider: str, system: str, parts: list[dict[str, Any]], *, vi
                 continue
             if status >= 400:
                 # 401/403: chave recusada; 404: modelo indisponível para esta conta.
-                _block(provider, model, 1800 if status in (401, 402, 403, 404) else 60)
+                # Em vídeo, 400/403 costuma ser aquele vídeo (privado, restrito): não pausa o modelo.
+                if not (video and status in (400, 403)):
+                    _block(provider, slot, 1800 if status in (401, 402, 403, 404) else 60)
                 errors.append(f"{model}: HTTP {status}")
                 break
             try:
