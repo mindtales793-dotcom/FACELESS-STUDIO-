@@ -715,7 +715,9 @@ def _video_motion_filters(motion: str, strength: float, dur: float, w: int, h: i
         y = cy
     else:  # punch_in e fallback
         x, y = cx, cy
-    out.append(f"crop={w}:{h}:{x}:{y}")
+    # Aspas simples: as expressões de handheld/orbit têm vírgulas (min/max) que o FFmpeg
+    # interpretaria como separador de filtros ("No such filter: 'min(iw-ow'").
+    out.append(f"crop={w}:{h}:'{x}':'{y}'")
     return out
 
 

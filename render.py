@@ -365,6 +365,13 @@ def render_project(pid: str) -> None:
         if not audio_path.exists() or not srt_path.exists():
             raise RuntimeError("O áudio ou o arquivo SRT não foi encontrado no projeto.")
 
+        # Pasta de trabalho: limpa UMA vez, antes de qualquer arquivo ser gravado nela.
+        # (Antes ela era apagada depois do corte de silêncios, o que removia o
+        # narracao_cortada_*.m4a e causava "Error opening input" no FFmpeg.)
+        work = folder / "render_work"
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(parents=True, exist_ok=True)
+
         # Corte de silêncios (se habilitado na config de montagem)
         montagem_cfg = project_config.load_config(pid).get("montagem", {})
         if montagem_cfg.get("cortar_silencios", True):
@@ -373,11 +380,13 @@ def render_project(pid: str) -> None:
             T.log("Cortando silêncios da narração…", stage="audio")
             audio_path, audio_len = cortar_silencios(
                 audio_path, limiar=limiar, pausa_maxima=pausa_max,
-                work_dir=folder / "render_work",
+                work_dir=work,
             )
             T.log(f"Áudio cortado: {audio_len:.1f}s.", stage="audio")
         else:
             audio_len = media_duration(audio_path)
+        if not audio_path.is_file() or audio_path.stat().st_size <= 0:
+            raise RuntimeError(f"O áudio da narração não foi encontrado: {audio_path}")
         scenes = sorted(state.get("scenes", []), key=lambda s: s["start"])
         if not scenes:
             raise RuntimeError("Nenhuma cena foi encontrada. Reenvie um arquivo SRT válido.")
@@ -398,10 +407,6 @@ def render_project(pid: str) -> None:
 
         media = ensure_media(pid, T, 2, 22)
         T.check()
-
-        work = folder / "render_work"
-        shutil.rmtree(work, ignore_errors=True)
-        work.mkdir(exist_ok=True)
 
         # --- clipes com o estilo
         T.update(stage="segments", status="running", detail=f"0 de {len(scenes)} clipes", progress=0, message="Montando os clipes com o estilo escolhido...", log="Aplicando cor, movimento e transições em cada cena.")
@@ -514,9 +519,12 @@ def render_project(pid: str) -> None:
                 cmd += ["-vf", fade_vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p"]
             else:
                 cmd += ["-c:v", "copy"]
-        cmd += ["-map", "0:v:0", "-map", "1:a:0", "-c:a", "copy"]
+        cmd += ["-map", "0:v:0", "-map", "1:a:0"]
         if fade_af:
-            cmd += ["-af", fade_af]
+            # Filtro de áudio (fade) exige re-codificar; não pode usar "-c:a copy".
+            cmd += ["-af", fade_af, "-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
+        else:
+            cmd += ["-c:a", "copy"]
         cmd += ["-t", f"{audio_len:.3f}", "-movflags", "+faststart", str(output)]
         run_ffmpeg(cmd, total=audio_len, on_progress=lambda f: T.update(stage="finish", progress=int(f * 100), overall=76 + int(22 * f)),
                    timeout=max(3600, int(audio_len * 15)), cancel_check=T.cancelled)

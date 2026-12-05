@@ -55,14 +55,70 @@ def parse_srt(text: str) -> list[dict[str, Any]]:
     return cues
 
 
+_PT_STRONG_HINTS = {
+    "de", "da", "do", "das", "dos", "no", "na", "nos", "nas", "com", "para",
+    "por", "uma", "um", "não", "são", "é", "às", "ao", "à", "sobre", "entre",
+    # substantivos visuais comuns sem acento, para consultas curtas em português
+    "homem", "mulher", "criança", "cidade", "noite", "dia", "rua", "praia",
+    "mar", "sol", "chuva", "floresta", "montanha", "carro", "casa", "comida",
+    "trabalho", "dinheiro", "família", "cachorro", "gato", "animal", "pessoa",
+}
+_PT_CHARS = set("ãõçáéíóúâêôà")
+_PT_SUFFIX_RE = re.compile(r"\b[a-zà-ÿ]+(?:ndo|ção|ções|mente|dade)\b")
+
+
+def looks_portuguese(text: str) -> bool:
+    """Heurística rápida para não traduzir consultas que já estão em inglês."""
+    low = " ".join(str(text or "").lower().split())
+    if not low:
+        return False
+    if any(ch in low for ch in _PT_CHARS):
+        return True
+    words = re.findall(r"[a-zà-ÿ]+", low)
+    if any(word in _PT_STRONG_HINTS for word in words):
+        return True
+    return bool(_PT_SUFFIX_RE.search(low))
+
+
+def _google_translate(text: str) -> str:
+    import json as _json
+    import urllib.parse
+    import urllib.request
+
+    q = urllib.parse.quote(text)
+    url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q={q}"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=3) as response:
+        data = _json.loads(response.read())
+    parts = data[0]
+    return " ".join(part[0] for part in parts if part and part[0]).strip()
+
+
+def _mymemory_translate(text: str) -> str:
+    import json as _json
+    import urllib.parse
+    import urllib.request
+
+    q = urllib.parse.quote(text[:500])
+    url = f"https://api.mymemory.translated.net/get?q={q}&langpair=pt|en"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=6) as response:
+        data = _json.loads(response.read())
+    if int(data.get("responseStatus") or 0) != 200:
+        return ""
+    result = str((data.get("responseData") or {}).get("translatedText") or "").strip()
+    return "" if "MYMEMORY WARNING" in result.upper() else result
+
+
 def _translate_to_en(text: str) -> str:
-    """Traduz texto para inglês usando o endpoint gratuito do Google Translate.
+    """Traduz texto para inglês usando endpoints gratuitos (Google e MyMemory).
 
     A tradução é opcional: se a rede estiver bloqueada ou lenta, a busca usa o
-    texto original. Depois da primeira falha, o app fica 10 minutos sem tentar
-    de novo, para não travar a criação de projetos cena por cena.
+    texto original. Depois da primeira falha dos dois serviços, o app fica 10
+    minutos sem tentar de novo, para não travar a criação de projetos cena por
+    cena. O texto original é devolvido sem alteração quando nada responde.
     """
-    global _TRANSLATION_OFF_UNTIL
+    global _TRANSLATION_OFF_UNTIL, _GOOGLE_TRANSLATE_OFF_UNTIL
     key = " ".join(text.lower().split())[:220]
     if key in _TRANSLATION_CACHE:
         return _TRANSLATION_CACHE[key]
@@ -75,30 +131,42 @@ def _translate_to_en(text: str) -> str:
     if _TRANSLATION_WINDOW["left"] <= 0:
         return text
     _TRANSLATION_WINDOW["left"] -= 1
-    try:
-        import urllib.request
-        import urllib.parse
-        import json as _json
-        q = urllib.parse.quote(text)
-        url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q={q}"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=3) as r:
-            data = _json.loads(r.read())
-            parts = data[0]
-            result = " ".join(p[0] for p in parts if p and p[0]).strip()
-            if result:
-                if len(_TRANSLATION_CACHE) > 600:
-                    _TRANSLATION_CACHE.clear()
-                _TRANSLATION_CACHE[key] = result
+
+    # Se o Google já recusou (429/bloqueio), não gasta 3 s em cada nova consulta:
+    # usa o MyMemory por 10 minutos e volta a tentar o Google depois.
+    if time.monotonic() < _GOOGLE_TRANSLATE_OFF_UNTIL:
+        translators = (_mymemory_translate,)
+    else:
+        translators = (_google_translate, _mymemory_translate)
+    for translate in translators:
+        try:
+            result = translate(text)
+        except Exception:
+            if translate is _google_translate:
+                _GOOGLE_TRANSLATE_OFF_UNTIL = time.monotonic() + 600
+            continue
+        if result:
+            if len(_TRANSLATION_CACHE) > 600:
+                _TRANSLATION_CACHE.clear()
+            _TRANSLATION_CACHE[key] = result
             return result
-    except Exception:
-        _TRANSLATION_OFF_UNTIL = time.monotonic() + 600
-        return text
+
+    _TRANSLATION_OFF_UNTIL = time.monotonic() + 600
+    return text
+
+
+def translate_to_english(text: str) -> str:
+    """Traduz uma consulta em português para inglês; devolve o original se falhar."""
+    clean = " ".join(str(text or "").split())
+    if not clean or not looks_portuguese(clean):
+        return clean
+    return _translate_to_en(clean) or clean
 
 
 # Cache de traduções: evita repetir a mesma chamada em cenas parecidas.
 _TRANSLATION_CACHE: dict[str, str] = {}
 _TRANSLATION_OFF_UNTIL = 0.0
+_GOOGLE_TRANSLATE_OFF_UNTIL = 0.0
 # Orçamento de rede: no máximo 12 traduções por minuto, para a criação de
 # projetos longos não ficar esperando o tradutor cena por cena.
 _TRANSLATION_WINDOW: dict[str, float] = {"left": 12, "reset": 0.0}

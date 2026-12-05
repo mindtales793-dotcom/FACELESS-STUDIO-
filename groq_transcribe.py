@@ -650,7 +650,7 @@ def cues_to_srt(cues: list[dict[str, Any]]) -> str:
     return "\n".join(lines).strip() + "\n" if lines else ""
 
 
-def srt_from_words(words: list[dict[str, Any]], *, max_words: int = 20, min_words: int = 6,
+def srt_from_words(words: list[dict[str, Any]], *, max_words: int = 12, min_words: int = 4,
                    duration: float = 0.0) -> str:
     return cues_to_srt(cues_from_words(words, max_words=max_words, min_words=min_words, duration=duration))
 

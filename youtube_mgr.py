@@ -8,6 +8,7 @@ import re
 import requests
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,34 @@ except Exception:
 
 YOUTUBE_CACHE_DIR = DATA_DIR / "youtube_cache"
 YOUTUBE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+# Buscas via yt-dlp raspam o YouTube. Muitas em paralelo são lentas e podem ser bloqueadas,
+# então o número simultâneo é limitado, e após falhas seguidas a busca pausa por alguns minutos.
+try:
+    _YT_MAX_PARALELO = max(1, min(6, int(os.getenv("YOUTUBE_SEARCH_WORKERS", "2") or 2)))
+except ValueError:
+    _YT_MAX_PARALELO = 2
+_YT_SEM = threading.Semaphore(_YT_MAX_PARALELO)
+_YT_LOCK = threading.Lock()
+_YT_STATE = {"falhas": 0, "ate": 0.0}
+_YT_LIMITE_FALHAS = 5
+_YT_PAUSA = 300.0
+
+
+def _yt_pausado() -> bool:
+    with _YT_LOCK:
+        return time.time() < _YT_STATE["ate"]
+
+
+def _yt_registrar(ok: bool) -> None:
+    with _YT_LOCK:
+        if ok:
+            _YT_STATE["falhas"] = 0
+            return
+        _YT_STATE["falhas"] += 1
+        if _YT_STATE["falhas"] >= _YT_LIMITE_FALHAS:
+            _YT_STATE["ate"] = time.time() + _YT_PAUSA
+            _YT_STATE["falhas"] = 0
 
 
 def extract_video_id(url_or_id: str) -> str | None:
@@ -61,31 +90,43 @@ _YT_SKIP_CHANNEL_WORDS = {
 }
 
 
-def _is_good_broll(title: str, channel: str, duration: float) -> bool:
-    """Retorna True se o vídeo parece ser um clipe b-roll/documental adequado."""
+def _is_good_broll(title: str, channel: str, duration: float, strict: bool = True) -> bool:
+    """Retorna True se o vídeo parece ser um clipe adequado.
+
+    Quando strict=False (busca manual/biblioteca), relaxa os filtros para
+    não excluir vídeos que podem ser exatamente o que o usuário procura.
+    """
     t = title.lower()
     c = channel.lower()
-    # Rejeita por palavra no título
+    # Rejeita por palavra no título (sempre)
     for w in _YT_SKIP_TITLE_WORDS:
         if w in t:
             return False
-    # Rejeita por palavra no canal
+    # Rejeita por palavra no canal (sempre)
     for w in _YT_SKIP_CHANNEL_WORDS:
         if w in c:
             return False
-    # Rejeita Shorts muito curtos (< 10s) e lives/vídeos absurdamente longos
-    if 0 < duration < 10:
+    # Rejeita Shorts muito curtos (< 5s) e lives absurdamente longas
+    if 0 < duration < 5:
         return False
     if duration > 7200:  # > 2h → provavelmente live ou longa-metragem
         return False
+    # Filtros adicionais só em modo estático (busca automática por cena)
+    if strict:
+        # Não rejeita por duração máxima em modo manual
+        pass
     return True
 
 
-def youtube_search(query: str, per: int = 4, orientation: str = "landscape") -> list[dict[str, Any]]:
+def youtube_search(query: str, per: int = 4, orientation: str = "landscape",
+                   add_broll_terms: bool = True) -> list[dict[str, Any]]:
     """Busca vídeos b-roll ilustrativos no YouTube com yt-dlp (sem chave de API).
 
     Usa termos de footage/cinematic para achar clipes visuais relevantes para a
     cena, filtra música/podcast/reaction e ordena por relevância do título.
+
+    Com ``add_broll_terms=False`` a consulta é usada como o usuário digitou, o
+    que é melhor para a busca manual da Biblioteca de Mídia (inclusive quadros).
     """
     import yt_dlp
 
@@ -93,43 +134,63 @@ def youtube_search(query: str, per: int = 4, orientation: str = "landscape") -> 
     if not query_clean:
         return []
 
-    cache_key = hashlib.sha256(f"yt|{query_clean.lower()}|{per}|{orientation}".encode("utf-8")).hexdigest()[:24]
+    cache_key = hashlib.sha256(
+        f"yt|{query_clean.lower()}|{per}|{orientation}|{int(bool(add_broll_terms))}".encode("utf-8")
+    ).hexdigest()[:24]
     cache_file = YOUTUBE_CACHE_DIR / f"search_{cache_key}.json"
     try:
         if cache_file.exists() and (time.time() - cache_file.stat().st_mtime) < 24 * 60 * 60:
             cached = json.loads(cache_file.read_text(encoding="utf-8"))
-            if isinstance(cached, list) and cached:
-                return cached
+            if isinstance(cached, list):
+                # Resultado vazio também fica em cache (por 30 min): sem isso, uma
+                # busca lenta sem resultados era repetida a cada cena.
+                if cached or (time.time() - cache_file.stat().st_mtime) < 30 * 60:
+                    return cached
     except (OSError, json.JSONDecodeError):
         pass
 
-    # Monta termo de busca com qualificadores b-roll para clipes sem legendas/música
-    if orientation == "portrait":
-        broll_suffix = "vertical stock footage b-roll"
+    # Monta termo de busca: em modo manual (add_broll_terms=False) usa a query
+    # exatamente como digitada para não diluir a relevância com termos genéricos
+    if not add_broll_terms:
+        search_term = query_clean
     else:
-        broll_suffix = "stock footage b-roll cinematic 4k"
+        if orientation == "portrait":
+            broll_suffix = "vertical stock footage b-roll"
+        else:
+            broll_suffix = "stock footage b-roll cinematic 4k"
 
-    # Evita duplicar se a query já tem termos de footage
-    already_has_broll = any(w in query_clean.lower() for w in
-                             ("b-roll", "broll", "footage", "cinematic", "stock", "documentary"))
-    search_term = query_clean if already_has_broll else f"{query_clean} {broll_suffix}"
+        # Evita duplicar se a query já tem termos de footage
+        already_has_broll = any(w in query_clean.lower() for w in
+                                 ("b-roll", "broll", "footage", "cinematic", "stock", "documentary"))
+        if already_has_broll:
+            search_term = query_clean
+        else:
+            search_term = f"{query_clean} {broll_suffix}"
 
+    # Busca mais candidatos para ter melhores opções de relevância
     limit = max(1, min(12, per))
+    search_limit = max(limit * 4, 20)
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
         "extract_flat": True,
         "skip_download": True,
+        "socket_timeout": 20,
     }
 
     stop = {"the", "and", "for", "with", "from", "this", "that", "com", "para", "dos", "das", "uma", "que"}
     query_words = {w for w in re.findall(r"[a-z0-9]+", query_clean.lower()) if len(w) > 2 and w not in stop}
+    # Palavras da descrição também contam para relevância
+    query_text = query_clean.lower()
 
     results: list[dict[str, Any]] = []
+    if _yt_pausado():
+        return []  # YouTube falhando/bloqueando: não perde tempo com cada cena
+    _YT_SEM.acquire()
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            # Busca candidatos em dobro para compensar os filtrados
-            data = ydl.extract_info(f"ytsearch{limit * 4}:{search_term}", download=False)
+            # Busca candidatos em quantidade maior para compensar os filtrados
+            data = ydl.extract_info(f"ytsearch{search_limit}:{search_term}", download=False)
             entries = data.get("entries") or []
 
             for entry in entries:
@@ -142,19 +203,41 @@ def youtube_search(query: str, per: int = 4, orientation: str = "landscape") -> 
                 duration = float(entry.get("duration") or 0)
                 title_orig = entry.get("title") or "Vídeo do YouTube"
                 channel = entry.get("channel") or entry.get("uploader") or "YouTube"
+                description = str(entry.get("description") or "")
 
-                # Filtro de qualidade: só clipes b-roll/documentais adequados
-                if not _is_good_broll(title_orig, channel, duration):
+                # Filtro de qualidade: relaxa para busca manual, estrito para automática
+                strict = add_broll_terms
+                if not _is_good_broll(title_orig, channel, duration, strict=strict):
                     continue
 
                 title_low = str(title_orig).lower()
-                overlap = sum(1 for word in query_words if word in title_low)
-                relevance = round(overlap / max(1, len(query_words)), 3)
-                score = overlap * 2.0
-                if 12 <= duration <= 240:
-                    score += 2.0
+                desc_low = description.lower()
+                channel_low = channel.lower()
+
+                # Pontuação: título tem peso maior, descrição e canal têm peso menor
+                title_overlap = sum(1 for word in query_words if word in title_low)
+                desc_overlap = sum(1 for word in query_words if word in desc_low)
+                channel_overlap = sum(1 for word in query_words if word in channel_low)
+
+                # Relevância baseada em título (peso 60%), descrição (30%), canal (10%)
+                total_words = max(1, len(query_words))
+                relevance = round(
+                    (title_overlap * 0.6 + desc_overlap * 0.3 + channel_overlap * 0.1) / total_words,
+                    3,
+                )
+                score = title_overlap * 3.0 + desc_overlap * 1.5 + channel_overlap * 1.0
+
+                # Duração ideal: entre 15s e 300s (clipes curtos são melhores para quadros)
+                if 15 <= duration <= 300:
+                    score += 3.0
+                elif 300 < duration <= 600:
+                    score += 1.0
                 elif duration > 600:
                     score -= 1.0
+                elif 0 < duration < 15:
+                    score -= 1.0
+
+                # Bônus para termos de qualidade no título
                 if any(w in title_low for w in ("b-roll", "broll", "footage", "cinematic", "documentary", "aerial", "drone")):
                     score += 1.5
 
@@ -179,24 +262,26 @@ def youtube_search(query: str, per: int = 4, orientation: str = "landscape") -> 
                     "height": 720 if orientation != "portrait" else 1280,
                     "duration": round(duration, 1) if duration else None,
                     "title": title_orig[:100],
-                    "description": str(entry.get("description") or "")[:240],
+                    "description": description[:240],
                     "tags": [query_clean[:60]],
                     "relevance": relevance,
                     "video_id": vid,
                     "_score": round(score, 2),
                 })
+        _yt_registrar(True)
     except Exception:
-        pass
+        _yt_registrar(False)
+    finally:
+        _YT_SEM.release()
 
     results.sort(key=lambda item: (-float(item.get("_score") or 0), -float(item.get("relevance") or 0)))
     for item in results:
         item.pop("_score", None)
     results = results[:limit]
-    if results:
-        try:
-            cache_file.write_text(json.dumps(results, ensure_ascii=False), encoding="utf-8")
-        except OSError:
-            pass
+    try:
+        cache_file.write_text(json.dumps(results, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
     return results
 
 
@@ -238,8 +323,13 @@ def locate_youtube_moment(
     model: str | None = None,
     max_seconds: int = 10,
     context: str = "",
+    fallback_models: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Localiza com OpenRouter o melhor intervalo do vídeo para a fala exata do SRT."""
+    """Localiza com OpenRouter o melhor intervalo do vídeo para a fala exata do SRT.
+
+    Tenta o modelo configurado e, em caso de falha (ex.: 402 pagamento exigido
+    na cota gratuita), tenta modelos de fallback gratuitos antes de desistir.
+    """
     key = (os.getenv("OPENROUTER_API_KEY") or "").strip()
     if not key:
         raise RuntimeError("Configure OPENROUTER_API_KEY para localizar o momento no vídeo.")
@@ -255,46 +345,73 @@ def locate_youtube_moment(
     source_duration = _youtube_video_duration(url)
     if source_duration <= 0:
         raise RuntimeError("Não foi possível confirmar a duração do vídeo.")
-    selected_model = (model or os.getenv("OPENROUTER_VISION_MODEL") or "google/gemini-2.5-flash").strip()
-    prompt = (
-        "Você é um editor de vídeo documental. Analise a linha do tempo do vídeo e encontre "
-        "UM único trecho contínuo que melhor represente visualmente a fala atual. Priorize a ação "
-        "e o significado exato, não apenas palavras parecidas. Escolha quando a ação está visível; "
-        "evite introduções, créditos, tela preta e partes sem relação. Use os segundos contados "
-        "desde o início do vídeo. Não invente timestamps: navegue na linha do tempo e use o tempo "
-        "real observado. O intervalo deve ter entre 1 segundo e " + str(limit) + " segundos. "
-        "Se nenhuma cena mostrar algo relacionado, retorne match=false. Responda somente JSON com "
-        "match (boolean), start_seconds (número), end_seconds (número), confidence (0 a 1), "
-        "reason (frase em português) e visual_summary (frase)."
-        "\n\nFALA EXATA DO SRT:\n" + narration +
-        "\n\nCONTEXTO VIZINHO (somente para desambiguar):\n" +
-        (" ".join(str(context or "").split())[:1800] or "Não fornecido") +
-        "\n\nDURAÇÃO TOTAL DO VÍDEO: " + f"{source_duration:.2f}" + " segundos."
-    )
-    response = requests.post(
-        "https://openrouter.ai/api/v1/chat/completions",
-        headers={
-            "Authorization": f"Bearer {key}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": "http://localhost:3000",
-            "X-OpenRouter-Title": "FACELESS STUDIO",
-        },
-        json={
-            "model": selected_model,
-            "messages": [{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "video_url", "video_url": {"url": url, "processing": "agentic"}},
-                ],
-            }],
-            "temperature": 0.1,
-            "max_tokens": 500,
-        },
-        timeout=(25, 240),
-    )
-    response.raise_for_status()
-    payload = response.json()
+
+    # Modelos gratuitos que costumam aceitar vídeo (ordem de preferência).
+    modelos = []
+    if model:
+        modelos.append(model.strip())
+    env_model = (os.getenv("OPENROUTER_VISION_MODEL") or "").strip()
+    if env_model and env_model not in modelos:
+        modelos.append(env_model)
+    for m in (fallback_models or []):
+        if m and m not in modelos:
+            modelos.append(m)
+    for m in ("google/gemini-2.5-flash", "openrouter/free"):
+        if m not in modelos:
+            modelos.append(m)
+
+    last_error = ""
+    for selected_model in modelos:
+        prompt = (
+            "Você é um editor de vídeo documental. Analise a linha do tempo do vídeo e encontre "
+            "UM único trecho contínuo que melhor represente visualmente a fala atual. Priorize a ação "
+            "e o significado exato, não apenas palavras parecidas. Escolha quando a ação está visível; "
+            "evite introduções, créditos, tela preta e partes sem relação. Use os segundos contados "
+            "desde o início do vídeo. Não invente timestamps: navegue na linha do tempo e use o tempo "
+            "real observado. O intervalo deve ter entre 1 segundo e " + str(limit) + " segundos. "
+            "Se nenhuma cena mostrar algo relacionado, retorne match=false. Responda somente JSON com "
+            "match (boolean), start_seconds (número), end_seconds (número), confidence (0 a 1), "
+            "reason (frase em português), visual_summary (frase) e frame_seconds (segundo exato do melhor quadro dentro do trecho)."
+            "\n\nFALA EXATA DO SRT:\n" + narration +
+            "\n\nCONTEXTO VIZINHO (somente para desambiguar):\n" +
+            (" ".join(str(context or "").split())[:1800] or "Não fornecido") +
+            "\n\nDURAÇÃO TOTAL DO VÍDEO: " + f"{source_duration:.2f}" + " segundos."
+        )
+        try:
+            response = requests.post(
+                "https://openrouter.ai/api/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {key}",
+                    "Content-Type": "application/json",
+                    "HTTP-Referer": "http://localhost:3000",
+                    "X-OpenRouter-Title": "FACELESS STUDIO",
+                },
+                json={
+                    "model": selected_model,
+                    "messages": [{
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt},
+                            {"type": "video_url", "video_url": {"url": url, "processing": "agentic"}},
+                        ],
+                    }],
+                    "temperature": 0.1,
+                    "max_tokens": 500,
+                },
+                timeout=(25, 240),
+            )
+            if response.status_code in (401, 402, 403):
+                last_error = f"{selected_model}: OpenRouter {response.status_code} (sem crédito ou modelo não suporta vídeo)."
+                continue
+            response.raise_for_status()
+            payload = response.json()
+            break
+        except Exception as exc:
+            last_error = f"{selected_model}: {str(exc)[:160]}"
+            continue
+    else:
+        raise RuntimeError("OpenRouter não conseguiu localizar o trecho no vídeo com nenhum modelo disponível. " + last_error[:200])
+
     message = (((payload.get("choices") or [{}])[0].get("message")) or {})
     raw = message.get("content") or ""
     if isinstance(raw, list):
@@ -325,6 +442,13 @@ def locate_youtube_moment(
     end = min(end, start + limit, source_duration)
     if end - start < 0.8:
         raise RuntimeError("O trecho encontrado é curto demais para montar uma cena.")
+    frame_seconds = (start + end) / 2
+    try:
+        candidate_frame = _seconds(result.get("frame_seconds", frame_seconds))
+        if start <= candidate_frame < end:
+            frame_seconds = candidate_frame
+    except (TypeError, ValueError):
+        pass
     return {
         "video_id": video_id,
         "url": url,
@@ -332,6 +456,8 @@ def locate_youtube_moment(
         "start_seconds": round(start, 3),
         "end_seconds": round(end, 3),
         "duration": round(end - start, 3),
+        "frame_seconds": round(frame_seconds, 3),
+        "frame_offset_seconds": round(frame_seconds - start, 3),
         "confidence": round(confidence, 3),
         "reason": str(result.get("reason") or "")[:240],
         "visual_summary": str(result.get("visual_summary") or "")[:240],
@@ -376,7 +502,7 @@ def download_youtube_clip(
         return [{"start_time": start, "end_time": start + length, "title": "scene", "index": 1}]
 
     ydl_opts = {
-        "format": "best[ext=mp4]/best",
+        "format": "bestvideo+bestaudio/best",
         "outtmpl": output_template,
         "merge_output_format": "mp4",
         "quiet": True,

@@ -6,15 +6,25 @@ import json
 import math
 import os
 import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from typing import Any
 
 import requests
 
 from keys_mgr import is_active_key
+from scenes import translate_to_english
 from store import DATA_DIR
 import storyblocks_mgr
 import youtube_mgr
+
+# Cache de busca por cena (em memória): evita consultar a mesma fonte com a
+# mesma query repetidamente em cenas diferentes. TTL de 10 minutos.
+_SCENE_SEARCH_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_SCENE_SEARCH_LOCK = threading.Lock()
+_SCENE_SEARCH_TTL = 10 * 60  # 10 minutos
 
 # Catálogo mostrado na interface. A chave "env" indica qual Secret ativa a fonte.
 SOURCES: list[dict[str, Any]] = [
@@ -327,14 +337,18 @@ def unsplash_search(query: str, api_key: str, per: int, orientation: str) -> lis
     return options
 
 
-def openverse_search(query: str, per: int) -> list[dict[str, Any]]:
-    cache_key = f"openverse|{per}|{query.lower().strip()}"
+def openverse_search(query: str, per: int, orientation: str = "landscape") -> list[dict[str, Any]]:
+    cache_key = f"openverse|{per}|{orientation}|{query.lower().strip()}"
     cached = _cache_read(cache_key)
     if cached is not None:
         return cached
+    params: dict[str, Any] = {"q": query, "page_size": per, "mature": "false", "license_type": "commercial"}
+    aspect = {"portrait": "tall", "square": "square", "landscape": "wide"}.get(orientation)
+    if aspect:
+        params["aspect_ratio"] = aspect
     response = requests.get(
-        "https://api.openverse.org/v1/images/", params={"q": query, "page_size": per, "mature": "false"},
-        headers={"User-Agent": "FacelessCloudStudio/0.4 (media search tool)"}, timeout=35,
+        "https://api.openverse.org/v1/images/", params=params,
+        headers={"User-Agent": "FacelessCloudStudio/0.5 (media search tool)"}, timeout=35,
     )
     response.raise_for_status()
     options = []
@@ -368,27 +382,28 @@ def prelinger_search(query: str, per: int) -> list[dict[str, Any]]:
         "https://archive.org/advancedsearch.php",
         params={"q": search_q, "fl[]": ["identifier", "title"], "rows": per, "page": 1, "output": "json"},
         headers={"User-Agent": "FacelessStudio/1.0 (media search; contact via project repository)"},
-        timeout=35,
+        timeout=20,
     )
     response.raise_for_status()
     docs = response.json().get("response", {}).get("docs", [])
-    options: list[dict[str, Any]] = []
     allowed_markers = ("creativecommons.org/licenses/by/", "creativecommons.org/licenses/by-sa/",
                        "creativecommons.org/publicdomain/zero/", "creativecommons.org/publicdomain/mark/")
-    for doc in docs[:per]:
+    from urllib.parse import quote
+
+    def build_option(doc: dict[str, Any]) -> dict[str, Any] | None:
         identifier = str(doc.get("identifier") or "").strip()
         if not identifier:
-            continue
+            return None
         try:
             meta_response = requests.get(
                 f"https://archive.org/metadata/{identifier}",
                 headers={"User-Agent": "FacelessStudio/1.0 (media search)"},
-                timeout=25,
+                timeout=10,
             )
             meta_response.raise_for_status()
             metadata_payload = meta_response.json()
         except Exception:
-            continue
+            return None
         metadata = metadata_payload.get("metadata") or {}
         license_url = str(metadata.get("licenseurl") or "").strip()
         rights = str(metadata.get("rights") or "").strip()
@@ -397,10 +412,10 @@ def prelinger_search(query: str, per: int) -> list[dict[str, Any]]:
         # Sem licença explícita não entra na busca automática. NC e ND são excluídas
         # porque o app pode cortar, redimensionar e combinar o clipe em obras monetizadas.
         if "by-nc" in license_lower or "by-nd" in license_lower:
-            continue
+            return None
         if not (any(marker in license_lower for marker in allowed_markers)
                 or "public domain" in rights_lower or "domínio público" in rights_lower):
-            continue
+            return None
         files = metadata_payload.get("files") or []
         candidates = [
             f for f in files
@@ -409,7 +424,7 @@ def prelinger_search(query: str, per: int) -> list[dict[str, Any]]:
             and f.get("name")
         ]
         if not candidates:
-            continue
+            return None
         # Prioriza arquivos com dimensões conhecidas e evita escolher um arquivo excessivamente grande.
         candidates.sort(key=lambda f: (
             0 if int(f.get("height") or 0) in range(480, 1441) else 1,
@@ -418,9 +433,8 @@ def prelinger_search(query: str, per: int) -> list[dict[str, Any]]:
         ))
         chosen = candidates[0]
         filename = str(chosen["name"])
-        from urllib.parse import quote
         download_url = f"https://archive.org/download/{identifier}/{quote(filename)}"
-        options.append(_asset_option(
+        return _asset_option(
             provider="Prelinger Archives", media_type="video", asset_id=identifier,
             download_url=download_url, thumbnail=f"https://archive.org/services/img/{identifier}",
             source_url=f"https://archive.org/details/{identifier}",
@@ -431,9 +445,18 @@ def prelinger_search(query: str, per: int) -> list[dict[str, Any]]:
             duration=float(metadata.get("length")) if str(metadata.get("length") or "").replace(".", "", 1).isdigit() else None,
             title=str(metadata.get("title") or doc.get("title") or identifier)[:140],
             description=str(metadata.get("description") or "")[:240],
-        ))
-    if options:
-        _cache_write(cache_key, options)
+        )
+
+    docs = docs[:per]
+    if docs:
+        # Consulta os metadados em paralelo: antes cada item esperava o anterior
+        # e uma busca sem resultados levava mais de dez segundos.
+        with ThreadPoolExecutor(max_workers=min(6, len(docs))) as pool:
+            built = list(pool.map(build_option, docs))
+        options = [item for item in built if item]
+    else:
+        options = []
+    _cache_write(cache_key, options)
     return options
 
 
@@ -493,6 +516,251 @@ def wikimedia_search(query: str, media_type: str, per: int, project_id: str = ""
     return options
 
 
+def _youtube_frame_options(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Vídeos do YouTube como fonte de quadros reais.
+
+    A capa do vídeo serve apenas para o usuário identificar o clipe: ela não
+    comprova o conteúdo e não é devolvida como imagem. O quadro usado como
+    imagem é extraído do próprio trecho filmado, sob demanda, pelo endpoint
+    ``POST /api/media/youtube/frame`` (OpenRouter localiza o momento e o
+    FFmpeg retira o quadro real do vídeo autorizado).
+    """
+    out: list[dict[str, Any]] = []
+    for item in items:
+        watch_url = str(item.get("source_url") or item.get("download_url") or "").strip()
+        if not watch_url:
+            continue
+        thumb = str(item.get("thumbnail") or "").strip()
+        out.append({
+            **item,
+            "id": f"{item.get('id', 'yt')}_frame_source",
+            "provider": "YouTube · quadro real",
+            "media_type": "image",
+            "download_url": watch_url,
+            "source_url": watch_url,
+            "video_url": watch_url,
+            "thumbnail": thumb,
+            "thumbnail_fallback": "",
+            "license": "Quadro extraído do vídeo · reutilize somente com autorização",
+            "preview_only": True,
+            "requires_permission": True,
+            "frame_from_video": True,
+            "frame_source": True,
+            "needs_frame_extraction": True,
+            "title": str(item.get("title") or "Vídeo do YouTube")[:120],
+        })
+    return out
+
+
+# ------------------------------------------------------------------ IA de busca
+def generate_ai_search_variations(query: str, context: str = "", count: int = 4) -> list[str]:
+    """Usa OpenRouter para gerar variações de busca mais descritivas.
+
+    Transforma uma consulta genérica (ex: "cidade") em variações específicas
+    (ex: "rua movimentada cidade noite chuva neons", "arquitetura moderna vidro
+    refletindo sol", etc.), melhorando drasticamente a relevância dos resultados
+    nos bancos de stock.
+    """
+    key = (os.getenv("OPENROUTER_API_KEY") or "").strip()
+    if not key:
+        return []
+
+    prompt = (
+        "Você é um especialista em pesquisa de imagens e vídeos stock. "
+        "Gere " + str(count) + " variações curtas em inglês (máximo 4 palavras cada) "
+        "que ajudem a encontrar imagens/vídeos mais relevantes e específicos.\n\n"
+        "Consulta original: \"" + str(query or "") + "\"\n"
+        "Contexto da cena: \"" + str(context or "") + "\"\n\n"
+        "Regras:\n"
+        "- Cada variação: 2-4 palavras em inglês\n"
+        "- Foque em elementos visuais concretos (cenário, ação, iluminação, estilo)\n"
+        "- Não repita a mesma consulta\n"
+        "- Responda APENAS com uma lista JSON de strings\n"
+        "Exemplo: [\"cinematic city street night\", \"urban traffic blurred motion\"]\n"
+    )
+    try:
+        response = requests.post(
+            "https://openrouter.ai/api/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": os.getenv("OPENROUTER_MODEL") or "google/gemini-2.5-flash",
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.4,
+                "max_tokens": 200,
+            },
+            timeout=30,
+        )
+        if not response.ok:
+            return []
+        payload = response.json()
+        content = str(payload.get("choices", [{}])[0].get("message", {}).get("content", "")).strip()
+        match = re.search(r"\[.*\]", content, re.DOTALL)
+        if match:
+            variations = json.loads(match.group(0))
+            return [str(v).strip() for v in variations if str(v).strip()][:count]
+    except Exception:
+        pass
+    return []
+
+
+# Mapa usado pela busca manual da Biblioteca de Mídia. Cada fonte chama a mesma
+# função usada pela busca automática das cenas, preservando cache e licenças.
+# YouTube usa a consulta original (conteúdo em português costuma ser melhor lá);
+# os bancos internacionais usam a tradução em inglês, quando houver.
+def _library_source_call(source: str, query: str, stock_query: str, per: int, orientation: str,
+                         media_type: str, project_id: str) -> tuple[list[dict[str, Any]], str | None]:
+    if source in ("youtube_video", "youtube_frame"):
+        found = youtube_mgr.youtube_search(
+            query, per=per, orientation=orientation, add_broll_terms=False,
+        )
+        if source == "youtube_frame" or media_type == "image":
+            # Somente vídeos candidatos: o quadro real é extraído sob demanda.
+            return _youtube_frame_options(found), None
+        return found, None
+    if source == "storyblocks_video":
+        return storyblocks_mgr.storyblocks_search(
+            stock_query, provider_key("STORYBLOCKS_API_KEY", "Storyblocks"), "video", per, orientation,
+            project_id=project_id,
+        ), None
+    if source == "storyblocks_image":
+        return storyblocks_mgr.storyblocks_search(
+            stock_query, provider_key("STORYBLOCKS_API_KEY", "Storyblocks"), "image", per, orientation,
+            project_id=project_id,
+        ), None
+    if source == "pexels_video":
+        return pexels_search(stock_query, provider_key("PEXELS_API_KEY", "Pexels"), "video", per, orientation), None
+    if source == "pexels_image":
+        return pexels_search(stock_query, provider_key("PEXELS_API_KEY", "Pexels"), "image", per, orientation), None
+    if source == "coverr_video":
+        return coverr_search(stock_query, provider_key("COVERR_API_KEY", "Coverr"), per), None
+    if source == "pixabay_video":
+        return pixabay_search(stock_query, provider_key("PIXABAY_API_KEY", "Pixabay"), "video", per, orientation), None
+    if source == "pixabay_image":
+        return pixabay_search(stock_query, provider_key("PIXABAY_API_KEY", "Pixabay"), "image", per, orientation), None
+    if source == "unsplash_image":
+        return unsplash_search(stock_query, provider_key("UNSPLASH_ACCESS_KEY", "Unsplash"), per, orientation), None
+    if source == "openverse_image":
+        return openverse_search(stock_query, per, orientation), None
+    if source == "prelinger_video":
+        return prelinger_search(stock_query, per), None
+    if source == "wikimedia_image":
+        return wikimedia_search(stock_query, "image", per, project_id=project_id), None
+    if source == "wikimedia_video":
+        return wikimedia_search(stock_query, "video", per, project_id=project_id), None
+    return [], None
+
+
+def search_library(query: str, sources: list[str] | None = None, media_type: str = "image",
+                   orientation: str = "landscape", per: int = 12,
+                   project_id: str = "faceless-media-library") -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, str]]:
+    """Busca manual em vários bancos ao mesmo tempo (Biblioteca de Mídia).
+
+    Diferente da busca automática por cena, não aplica o limite global de
+    consultas: cada fonte selecionada é chamada uma única vez e os erros são
+    devolvidos separadamente para a interface explicar o que falhou.
+
+    Consultas em português são traduzidas para inglês antes de consultar os
+    bancos internacionais (Pixabay, Unsplash, Pexels, Openverse, Wikimedia,
+    Storyblocks, Coverr e Prelinger). O YouTube continua usando a consulta
+    original, onde o conteúdo em português costuma ser mais relevante.
+    """
+    clean_query = " ".join(str(query or "").split())[:180]
+    if not clean_query:
+        return [], [], {"query": "", "search_query": ""}
+    media_type = media_type if media_type in ("image", "video", "mixed") else "image"
+    orientation = orientation if orientation in ("landscape", "portrait", "square") else "landscape"
+    try:
+        per = max(1, min(24, int(per or 12)))
+    except (TypeError, ValueError):
+        per = 12
+
+    stock_query = translate_to_english(clean_query)
+    available = {s["id"]: s for s in public_sources()}
+    if sources:
+        chosen = [s for s in dict.fromkeys(str(x) for x in sources) if s in SOURCE_IDS]
+    else:
+        chosen = [sid for sid, s in available.items()
+                  if s.get("ready") and s.get("kind") in (media_type, "mixed")]
+        if media_type in ("image", "mixed") and "youtube_frame" not in chosen:
+            chosen.append("youtube_frame")
+        if media_type in ("video", "mixed") and "youtube_video" not in chosen:
+            chosen.append("youtube_video")
+
+    # Impede misturar vídeo e foto quando a interface pediu um tipo específico,
+    # mas mantém o YouTube na busca de imagens: ele devolve vídeos candidatos e
+    # o quadro real é extraído pelo endpoint /api/media/youtube/frame.
+    if media_type == "image":
+        chosen = [s for s in chosen if s not in (
+            "pexels_video", "pixabay_video", "coverr_video", "wikimedia_video",
+            "prelinger_video", "storyblocks_video",
+        )]
+    elif media_type == "video":
+        chosen = [s for s in chosen if s not in (
+            "pexels_image", "pixabay_image", "unsplash_image", "openverse_image",
+            "wikimedia_image", "storyblocks_image",
+        )]
+
+    if not chosen:
+        return [], [], {"query": clean_query, "search_query": stock_query}
+
+    report: list[dict[str, Any]] = []
+    results: list[dict[str, Any]] = []
+
+    def run(source: str) -> tuple[str, list[dict[str, Any]], str | None]:
+        try:
+            items, error = _library_source_call(
+                source, clean_query, stock_query, per, orientation, media_type, project_id,
+            )
+            return source, items or [], error
+        except Exception as exc:  # uma fonte com problema não derruba as outras
+            return source, [], str(exc)[:240]
+
+    workers = max(1, min(6, len(chosen)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(run, source): source for source in chosen}
+        for future in as_completed(futures):
+            source = futures[future]
+            try:
+                _, items, error = future.result()
+            except Exception as exc:
+                items, error = [], str(exc)[:240]
+            meta = available.get(source, {"id": source, "provider": source})
+            label = str(meta.get("provider") or source)
+            if source == "youtube_frame":
+                label = "YouTube · quadro real"
+            elif source == "youtube_video" and media_type == "image":
+                label = "YouTube · quadro real"
+            report.append({
+                "source": source,
+                "provider": label,
+                "count": len(items),
+                "error": error or "",
+                "needs_key": bool(meta.get("needs_key")),
+                "ready": bool(meta.get("ready", True)),
+            })
+            results.extend(items)
+
+    # Ordena por relevância textual + qualidade técnica e intercala as fontes,
+    # para que uma única fonte não domine o topo da lista.
+    deduped: list[dict[str, Any]] = []
+    seen: set[tuple[Any, Any, Any]] = set()
+    rank_query = clean_query if stock_query.lower() == clean_query.lower() else f"{clean_query} {stock_query}"
+    for option in order_options(_decorate(results, rank_query), "image" if media_type == "image" else "video"):
+        key = (option.get("provider"), option.get("id"), option.get("media_type"))
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(option)
+    report.sort(key=lambda item: (0 if item.get("count") else 1, str(item.get("provider"))))
+    return deduped[: max(40, per * max(1, len(chosen)))], report, {
+        "query": clean_query,
+        "search_query": stock_query,
+    }
+
+
 def order_options(options: list[dict[str, Any]], pref: str) -> list[dict[str, Any]]:
     """Intercala as fontes e depois ordena por relevância/qualidade técnica."""
     by_source: dict[str, list[dict[str, Any]]] = {}
@@ -537,80 +805,130 @@ def search_scene_assets(query: str, sources: list[str], source_counts: dict[str,
         query_list.append(" ".join(query.split()[:3]))
     query_list = query_list[:12]
 
-    def run_source(source: str, q: str) -> None:
-        nonlocal messages, requests_made
+    # IA: gera variações de busca descritivas quando OPENROUTER_API_KEY está
+    # configurada. Transforma consultas genéricas (ex: "cidade") em variações
+    # específicas (ex: "rua movimentada cidade noite chuva neons"), melhorando
+    # drasticamente a relevância dos resultados nos bancos de stock.
+    ai_variations: list[str] = []
+    if (os.getenv("OPENROUTER_API_KEY") or "").strip():
+        try:
+            ai_variations = generate_ai_search_variations(query, "", 4)
+        except Exception:
+            ai_variations = []
+        for av in ai_variations:
+            av_clean = " ".join(str(av).split())[:160]
+            if av_clean and av_clean.lower() not in {q.lower() for q in query_list}:
+                query_list.append(av_clean)
+        query_list = query_list[:12]
+
+    # Limites automáticos por fonte são decididos no planejamento (uma única
+    # thread) para que a execução paralela não estoure a cota do provedor.
+    source_limits = {
+        "coverr_video": int(os.getenv("COVERR_SCENE_SEARCH_LIMIT", "30")),
+        "pixabay_video": int(os.getenv("PIXABAY_SCENE_SEARCH_LIMIT", "12")),
+        "pixabay_image": int(os.getenv("PIXABAY_SCENE_SEARCH_LIMIT", "12")),
+        "unsplash_image": int(os.getenv("UNSPLASH_SCENE_SEARCH_LIMIT", "25")),
+    }
+    limit_messages = {
+        "coverr_video": "Coverr: limite automático por projeto atingido.",
+        "pixabay_video": "Pixabay: limite automático por projeto atingido (pixabay_video). Pesquise esta cena manualmente.",
+        "pixabay_image": "Pixabay: limite automático por projeto atingido (pixabay_image). Pesquise esta cena manualmente.",
+        "unsplash_image": "Unsplash: limite automático por projeto atingido.",
+    }
+    plans: list[tuple[str, str]] = []
+    planned_by_source: dict[str, int] = {}
+
+    def plan_request(source: str, q: str) -> bool:
+        nonlocal requests_made
+        if requests_made >= max_requests:
+            return False
+        limit = source_limits.get(source)
+        if limit is not None:
+            used = source_counts.get(source, 0) + planned_by_source.get(source, 0)
+            if used >= limit:
+                message = limit_messages.get(source, "Limite automático da fonte atingido.")
+                if message not in messages:
+                    messages.append(message)
+                return False
         requests_made += 1
+        planned_by_source[source] = planned_by_source.get(source, 0) + 1
         requests_by_source[source] = requests_by_source.get(source, 0) + 1
+        plans.append((source, q))
+        return True
+
+    counts_lock = threading.Lock()
+    cache_lock = threading.Lock()
+
+    def _cache_get(source: str, q: str):
+        key = f"{source}|{q.lower()}"
+        with cache_lock:
+            entry = _SCENE_SEARCH_CACHE.get(key)
+        if entry and time.time() - entry[0] < _SCENE_SEARCH_TTL:
+            return entry[1]
+        return None
+
+    def _cache_set(source: str, q: str, items: list[dict[str, Any]]) -> None:
+        key = f"{source}|{q.lower()}"
+        with cache_lock:
+            _SCENE_SEARCH_CACHE[key] = (time.time(), items)
+
+    def run_source(source: str, q: str) -> None:
+        cached = _cache_get(source, q)
+        if cached is not None:
+            options.extend(cached)
+            return
+        found_items: list[dict[str, Any]] = []
         try:
             if source in ("youtube_video", "youtube_frame"):
                 from scenes import make_youtube_query
                 yt_query = make_youtube_query(q)
                 found = youtube_mgr.youtube_search(yt_query, per=per, orientation=orientation)
                 if source == "youtube_video":
-                    options.extend(found)
+                    found_items.extend(found)
                 else:
-                    # A opção está desligada por padrão; o renderizador extrai um quadro de até 10 s do vídeo autorizado.
-                    for item in found:
-                        thumb = item.get("thumbnail")
-                        if not thumb:
-                            continue
-                        options.append({
-                            **item,
-                            "id": f"{item.get('id', 'yt')}_frame",
-                            "provider": "YouTube · quadro",
-                            "media_type": "image",
-                            "download_url": item.get("download_url") or item.get("source_url") or "",
-                            "thumbnail": thumb,
-                            "duration": None,
-                            "license": "Quadro extraído do YouTube · reutilize somente com autorização",
-                            "requires_permission": True,
-                            "preview_only": True,
-                            "frame_from_video": True,
-                        })
+                    # Candidato de vídeo: o quadro real é extraído depois, quando o
+                    # usuário autoriza o recorte sincronizado com a fala.
+                    found_items.extend(_youtube_frame_options(found))
             elif source == "storyblocks_video":
-                options.extend(storyblocks_mgr.storyblocks_search(
+                found_items.extend(storyblocks_mgr.storyblocks_search(
                     q, provider_key("STORYBLOCKS_API_KEY", "Storyblocks"), "video", per, orientation,
                     project_id=project_id or "faceless-auto-project",
                 ))
             elif source == "storyblocks_image":
-                options.extend(storyblocks_mgr.storyblocks_search(
+                found_items.extend(storyblocks_mgr.storyblocks_search(
                     q, provider_key("STORYBLOCKS_API_KEY", "Storyblocks"), "image", per, orientation,
                     project_id=project_id or "faceless-auto-project",
                 ))
             elif source == "pexels_video":
-                options.extend(pexels_search(q, provider_key("PEXELS_API_KEY", "Pexels"), "video", per, orientation))
+                found_items.extend(pexels_search(q, provider_key("PEXELS_API_KEY", "Pexels"), "video", per, orientation))
             elif source == "pexels_image":
-                options.extend(pexels_search(q, provider_key("PEXELS_API_KEY", "Pexels"), "image", per, orientation))
+                found_items.extend(pexels_search(q, provider_key("PEXELS_API_KEY", "Pexels"), "image", per, orientation))
             elif source == "coverr_video":
-                if source_counts.get(source, 0) >= int(os.getenv("COVERR_SCENE_SEARCH_LIMIT", "30")):
-                    messages.append("Coverr: limite automático por projeto atingido.")
-                    return
-                options.extend(coverr_search(q, provider_key("COVERR_API_KEY", "Coverr"), per))
-                source_counts[source] = source_counts.get(source, 0) + 1
+                found_items.extend(coverr_search(q, provider_key("COVERR_API_KEY", "Coverr"), per))
+                with counts_lock:
+                    source_counts[source] = source_counts.get(source, 0) + 1
             elif source in ("pixabay_video", "pixabay_image"):
-                if source_counts.get(source, 0) >= int(os.getenv("PIXABAY_SCENE_SEARCH_LIMIT", "12")):
-                    messages.append(f"Pixabay: limite automático por projeto atingido ({source}). Pesquise esta cena manualmente.")
-                    return
-                options.extend(pixabay_search(q, provider_key("PIXABAY_API_KEY", "Pixabay"), "video" if source.endswith("video") else "image", per, orientation))
-                source_counts[source] = source_counts.get(source, 0) + 1
+                found_items.extend(pixabay_search(q, provider_key("PIXABAY_API_KEY", "Pixabay"), "video" if source.endswith("video") else "image", per, orientation))
+                with counts_lock:
+                    source_counts[source] = source_counts.get(source, 0) + 1
             elif source == "unsplash_image":
-                if source_counts.get(source, 0) >= int(os.getenv("UNSPLASH_SCENE_SEARCH_LIMIT", "25")):
-                    messages.append("Unsplash: limite automático por projeto atingido.")
-                    return
-                options.extend(unsplash_search(q, provider_key("UNSPLASH_ACCESS_KEY", "Unsplash"), per, orientation))
-                source_counts[source] = source_counts.get(source, 0) + 1
+                found_items.extend(unsplash_search(q, provider_key("UNSPLASH_ACCESS_KEY", "Unsplash"), per, orientation))
+                with counts_lock:
+                    source_counts[source] = source_counts.get(source, 0) + 1
             elif source == "openverse_image":
-                options.extend(openverse_search(q, per))
+                found_items.extend(openverse_search(q, per, orientation))
             elif source == "prelinger_video":
-                options.extend(prelinger_search(q, per))
+                found_items.extend(prelinger_search(q, per))
             elif source == "wikimedia_image":
-                options.extend(wikimedia_search(q, "image", per, project_id=project_id))
+                found_items.extend(wikimedia_search(q, "image", per, project_id=project_id))
             elif source == "wikimedia_video":
-                options.extend(wikimedia_search(q, "video", per, project_id=project_id))
+                found_items.extend(wikimedia_search(q, "video", per, project_id=project_id))
         except Exception as exc:  # uma fonte com problema não derruba a busca das outras
             message = str(exc)[:220]
             if message not in messages:
                 messages.append(message)
+        options.extend(found_items)
+        _cache_set(source, q, found_items)
 
     # Primeira rodada: garante ao menos uma consulta de banco para cada bloco
     # visual antes de gastar o orçamento repetindo fontes para o primeiro cue.
@@ -622,8 +940,8 @@ def search_scene_assets(query: str, sources: list[str], source_counts: dict[str,
         if q not in queries_used:
             queries_used.append(q)
         source = source_list[q_index % len(source_list)]
-        run_source(source, q)
-        used_sources_by_query.setdefault(q, set()).add(source)
+        if plan_request(source, q):
+            used_sources_by_query.setdefault(q, set()).add(source)
 
     # Segunda rodada: amplia a variedade de fontes para cada cue enquanto houver
     # orçamento. A primeira rodada já tentou cobrir todos os cues disponíveis.
@@ -635,8 +953,26 @@ def search_scene_assets(query: str, sources: list[str], source_counts: dict[str,
                 break
             if source in used_sources_by_query.get(q, set()):
                 continue
-            run_source(source, q)
-            used_sources_by_query.setdefault(q, set()).add(source)
+            if plan_request(source, q):
+                used_sources_by_query.setdefault(q, set()).add(source)
+
+    # Executa as consultas planejadas em paralelo: uma fonte lenta (Storyblocks,
+    # Prelinger, YouTube) não bloqueia as demais. O resultado final já é ordenado
+    # depois, então a ordem de conclusão não altera a saída.
+    if plans:
+        try:
+            source_workers = max(1, min(8, int(os.getenv("SCENE_SOURCE_WORKERS", "6") or 6)))
+        except ValueError:
+            source_workers = 6
+        with ThreadPoolExecutor(max_workers=min(source_workers, len(plans))) as pool:
+            futures = [pool.submit(run_source, source, q) for source, q in plans]
+            for future in as_completed(futures):
+                try:
+                    future.result()
+                except Exception as exc:
+                    message = str(exc)[:220]
+                    if message not in messages:
+                        messages.append(message)
 
     planned_requests = len(query_list) * len(source_list)
     if usage is not None:

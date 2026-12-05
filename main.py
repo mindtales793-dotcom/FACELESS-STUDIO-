@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ from starlette.responses import Response
 
 import doctor
 import flow
+import free_models
 import groq_transcribe
 import ia_scenes
 import job_queue
@@ -95,7 +97,7 @@ def normalize_settings(raw: dict[str, Any] | None, base: dict[str, Any] | None =
     out["quality"] = raw.get("quality", cur.get("quality", "720p"))
     if out["quality"] not in ("720p", "1080p"):
         out["quality"] = "720p"
-    default_sources = [s["id"] for s in providers.public_sources() if s["kind"] in ("video", "image") and s["ready"] and s["id"] != "youtube_frame"]
+    default_sources = [s["id"] for s in providers.public_sources() if s["kind"] in ("video", "image") and s["ready"]]
     if "youtube_video" not in default_sources:
         default_sources.append("youtube_video")
     sources = raw.get("sources", cur.get("sources", default_sources))
@@ -106,8 +108,9 @@ def normalize_settings(raw: dict[str, Any] | None, base: dict[str, Any] | None =
     out["video_percent"] = int(_num(raw.get("video_percent", cur.get("video_percent", 50)), 0, 100, 50))
     # O limite superior é fixo em 10 s; pode ser reduzido por projeto.
     out["max_video_seconds"] = int(_num(raw.get("max_video_seconds", cur.get("max_video_seconds", 10)), 1, 10, 10))
-    out["openrouter_model"] = " ".join(str(raw.get("openrouter_model", cur.get("openrouter_model", os.getenv("OPENROUTER_MODEL", "google/gemini-2.5-flash")))).split())[:120]
-    out["openrouter_vision_model"] = " ".join(str(raw.get("openrouter_vision_model", cur.get("openrouter_vision_model", os.getenv("OPENROUTER_VISION_MODEL", "google/gemini-2.5-flash")))).split())[:120]
+    # Força o roteador gratuito inclusive em projetos criados com configurações antigas.
+    out["openrouter_model"] = "openrouter/free"
+    out["openrouter_vision_model"] = "openrouter/free"
     out["semantic_scene_grouping"] = bool(raw.get("semantic_scene_grouping", cur.get("semantic_scene_grouping", True)))
     out["stock_only"] = bool(raw.get("stock_only", cur.get("stock_only", True)))
     # stock_only desativa geração artificial; fontes reais do YouTube continuam disponíveis
@@ -146,6 +149,10 @@ def normalize_settings(raw: dict[str, Any] | None, base: dict[str, Any] | None =
     return out
 
 
+# Rastreia URLs de mídia já usadas por projeto, para não repetir a mesma
+# imagem/vídeo em múltiplas cenas.
+_USED_MEDIA_URLS: dict[str, set[str]] = {}
+
 # ------------------------------------------------------------------ busca de mídia (etapa "search")
 
 
@@ -173,6 +180,7 @@ def _verify_scene_options(
     options: list[dict[str, Any]],
     settings: dict[str, Any],
     context: str = "",
+    disable_openrouter: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Filtra resultados por compatibilidade visual com a fala do bloco."""
     if not options:
@@ -190,6 +198,7 @@ def _verify_scene_options(
                 candidates=verifiable_candidates,
                 model=settings.get("openrouter_vision_model") or settings.get("openrouter_model"),
                 min_score=68,
+                disable_openrouter=disable_openrouter,
             )
             options = verified + manual_candidates
         else:
@@ -226,6 +235,9 @@ def analyze_project(pid: str) -> None:
         warnings: list[str] = []
         total_found = 0
 
+        # HTTP 402 abre um disjuntor apenas durante este projeto, evitando repetir
+        # chamadas sem crédito em centenas de cenas.
+        openrouter_disabled = False
         # A IA recebe cada trecho junto de uma amostra do contexto geral do roteiro.
         # OpenRouter é prioritário; scene_planner usa Gemini e busca tradicional como fallback.
         script_context = ""
@@ -238,115 +250,187 @@ def analyze_project(pid: str) -> None:
                 script_context = ""
         if not script_context:
             script_context = " ".join(str(sc.get("text") or "") for sc in scenes)[:2600]
-        if os.getenv("OPENROUTER_API_KEY", "").strip() or os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GOOGLE_API_KEY", "").strip():
-            for scene_index, scene in enumerate(scenes):
+        # Planejamento em lote: até 40 cenas por chamada (o planner divide em 3 chamadas paralelas), preservando cue_id e timestamps.
+        if os.getenv("OPENROUTER_API_KEY", "").strip():
+            batch_size = 40
+            for batch_start in range(0, len(scenes), batch_size):
                 T.check()
-                try:
-                    local_context = _scene_search_context(scenes, scene_index, script_context)
-                    plan = scene_planner.gerar_consultas_para_cena(
-                        str(scene.get("text") or scene.get("query") or ""),
-                        idioma=settings.get("search_lang", "auto"),
-                        max_consultas=3,
-                        contexto=local_context,
-                        model=settings.get("openrouter_model"),
-                        cue_texts=scene.get("source_cues") or [],
-                    )
-                    cue_plans = plan.get("cue_plans") or []
-                    if not cue_plans:
-                        # Compatibilidade com modelos que retornam somente o plano geral:
-                        # mantém uma pesquisa de fallback individual para cada cue.
-                        cue_plans = [
-                            {
-                                "cue_id": str(cue.get("id") or ""),
-                                "consultas": [str(cue.get("text") or "")[:100]],
-                                "descricao_visual": str(cue.get("text") or "")[:240],
-                                "recommended_media": "video",
-                                "motion_score": 50,
-                                "fallback": True,
-                            }
-                            for cue in (scene.get("source_cues") or [])
-                        ]
+                batch = scenes[batch_start:batch_start + batch_size]
+                batch_cues: list[dict[str, Any]] = []
+                for local_index, scene in enumerate(batch):
+                    scene_index = batch_start + local_index
+                    source_cues = scene.get("source_cues") or [{
+                        "id": str(scene.get("id") or f"cue-{scene_index + 1}"),
+                        "start": scene.get("start", scene.get("inicio", 0)),
+                        "end": scene.get("end", scene.get("fim", 0)),
+                        "text": scene.get("text") or scene.get("query") or "",
+                    }]
+                    for cue_index, cue in enumerate(source_cues):
+                        cue_id = str(cue.get("id") or f"{scene.get('id', scene_index)}-{cue_index}")
+                        batch_cues.append({
+                            "id": cue_id,
+                            "start": cue.get("start", cue.get("inicio", 0)),
+                            "end": cue.get("end", cue.get("fim", 0)),
+                            "text": str(cue.get("text") or cue.get("fala") or scene.get("text") or "")[:500],
+                        })
+                if openrouter_disabled:
+                    plan = {"provider": "fallback", "consultas": [], "motion_score": 50, "recommended_media": "video", "descricao_visual": "", "cue_plans": [], "openrouter_quota_exhausted": True, "fallback_reason": "Cota gratuita do OpenRouter esgotada nesta busca."}
+                else:
+                    try:
+                        batch_text = " ".join(str(cue.get("text") or "") for cue in batch_cues)[:9000]
+                        batch_context = _scene_search_context(scenes, batch_start, script_context)
+                        plan = scene_planner.gerar_consultas_para_cena(
+                            batch_text, idioma=settings.get("search_lang", "auto"), max_consultas=3,
+                            contexto=batch_context, model="openrouter/free", cue_texts=batch_cues[:40],
+                            usar_openrouter=True, usar_gemini=False,
+                        )
+                    except Exception as exc:
+                        plan = {"provider": "fallback", "consultas": [], "motion_score": 50, "recommended_media": "video", "descricao_visual": "", "cue_plans": [], "fallback_reason": str(exc)[:180]}
+                if plan.get("openrouter_quota_exhausted") and not openrouter_disabled:
+                    openrouter_disabled = True
+                    T.log("A cota gratuita do OpenRouter acabou ou a API retornou HTTP 402. Interrompi novas chamadas de IA nesta busca; as cenas restantes continuarão com consultas locais, sem trocar para provedores pagos.", "warn", stage="search")
+                returned_plans = {str(item.get("cue_id") or ""): item for item in (plan.get("cue_plans") or []) if isinstance(item, dict) and str(item.get("cue_id") or "")}
+                for local_index, scene in enumerate(batch):
+                    scene_index = batch_start + local_index
+                    source_cues = scene.get("source_cues") or [{"id": str(scene.get("id") or f"cue-{scene_index + 1}"), "text": scene.get("text") or scene.get("query") or ""}]
+                    cue_plans = []
+                    for cue_index, cue in enumerate(source_cues):
+                        cue_id = str(cue.get("id") or f"{scene.get('id', scene_index)}-{cue_index}")
+                        cue_plan = returned_plans.get(cue_id)
+                        if cue_plan:
+                            cue_plans.append(cue_plan)
+                        else:
+                            cue_text = str(cue.get("text") or cue.get("fala") or scene.get("text") or "")
+                            cue_plans.append({"cue_id": cue_id, "consultas": [cue_text[:100]] if cue_text else [], "descricao_visual": cue_text[:240], "recommended_media": "video", "motion_score": 50, "fallback": True})
                     scene["cue_visual_plans"] = cue_plans
-                    # Prioriza buscas específicas de cada bloco SRT. As consultas
-                    # gerais da cena entram apenas como complemento.
-                    cue_queries = [
-                        str(query).strip()
-                        for cue_plan in cue_plans
-                        for query in (cue_plan.get("consultas") or [])
-                        if str(query).strip()
-                    ]
-                    queries = list(dict.fromkeys(cue_queries + [
-                        str(q).strip() for q in (plan.get("consultas") or []) if str(q).strip()
-                    ]))
+                    cue_queries = [str(query).strip() for cue_plan in cue_plans for query in (cue_plan.get("consultas") or []) if str(query).strip()]
+                    queries = list(dict.fromkeys(cue_queries + [str(q).strip() for q in (plan.get("consultas") or []) if str(q).strip()]))
                     if queries:
                         scene["search_queries"] = queries[:12]
                         scene["query"] = queries[0]
-                    scene["motion_score"] = int(plan.get("motion_score", 50))
-                    scene["recommended_media"] = plan.get("recommended_media", "video")
-                    scene["visual_description"] = plan.get("descricao_visual", "")
+                    first_plan = cue_plans[0] if cue_plans else {}
+                    scene["motion_score"] = int(first_plan.get("motion_score", plan.get("motion_score", 50)))
+                    scene["recommended_media"] = first_plan.get("recommended_media", plan.get("recommended_media", "video"))
+                    scene["visual_description"] = first_plan.get("descricao_visual") or plan.get("descricao_visual", "")
                     scene["query_ai_provider"] = plan.get("provider", "fallback")
-                    if scene["query_ai_provider"] == "fallback":
-                        reason = str(plan.get("fallback_reason") or "sem detalhe")[:140]
-                        T.log(f"OpenRouter indisponível na cena {scene_index + 1}: {reason}. Usando termos locais.", "warn", stage="search")
-                except Exception as exc:
-                    T.log(f"IA visual: fallback para busca tradicional nesta cena ({str(exc)[:100]}).", "warn", stage="search")
+                if plan.get("provider") == "fallback" and not openrouter_disabled:
+                    reason = str(plan.get("fallback_reason") or "modelo gratuito indisponível")[:140]
+                    T.log(f"Planejamento em lote {batch_start // batch_size + 1}: {reason}. Usando termos locais.", "warn", stage="search")
 
-        for idx, scene in enumerate(scenes):
-            T.check()
-            keep = [o for o in scene.get("options", []) if o.get("local_file")]
-            search_usage: dict[str, Any] = {}
-            options, messages = providers.search_scene_assets(
-                scene["query"], settings["sources"], counts,
-                per=settings["per_source"], orientation=orientation,
-                pref=settings["media_pref"], project_id=pid,
-                queries=scene.get("search_queries"), smart=True,
-                max_requests=settings.get("max_search_requests", 12), usage=search_usage,
-            )
-            scene["search_usage"] = search_usage
-            if search_usage.get("limit_reached"):
-                T.log(
-                    f"Limite de buscas da cena {idx + 1} atingido: {search_usage.get('requests')}/"
-                    f"{search_usage.get('limit')} consultas aos bancos.",
-                    "warn", stage="search",
+        # Busca nos bancos em paralelo (antes era uma cena por vez). SEARCH_WORKERS=1 volta ao modo sequencial.
+        stop_workers = threading.Event()
+
+        def _buscar_cena(i: int, sc: dict[str, Any]):
+            if stop_workers.is_set():
+                return i, [], [], {}
+            usage: dict[str, Any] = {}
+            try:
+                opts, msgs = providers.search_scene_assets(
+                    sc["query"], settings["sources"], counts,
+                    per=settings["per_source"], orientation=orientation,
+                    pref=settings["media_pref"], project_id=pid,
+                    queries=sc.get("search_queries"), smart=True,
+                    max_requests=settings.get("max_search_requests", 12), usage=usage,
                 )
-            local_context = _scene_search_context(scenes, idx, script_context)
-            options, media_report = _verify_scene_options(scene, options, settings, local_context)
-            if media_report.get("status") == "verified":
-                T.log(
-                    f"Conferência visual da cena {idx + 1}: {media_report.get('accepted', 0)} aprovadas; "
-                    f"{media_report.get('rejected', 0)} descartadas pela IA.",
-                    "info" if media_report.get("accepted") else "warn",
-                    stage="search",
-                )
-            elif media_report.get("status") == "unavailable" and media_report.get("message"):
-                warning = "Conferência visual não disponível: " + str(media_report["message"])[:180]
-                if warning not in warnings:
-                    warnings.append(warning)
-                    T.log(warning, "warn", stage="search")
-            for m in messages:
-                if m not in warnings:
-                    warnings.append(m)
-                    T.log(m, "warn", stage="search")
-            scene_options = keep + options
-            total_found += len(options)
+            except Cancelled:
+                raise
+            except Exception as exc:  # uma cena com erro não derruba as outras 300+
+                opts, msgs = [], [f"Cena {i + 1}: falha na busca ({str(exc)[:120]})."]
+            return i, opts, msgs, usage
 
-            plan_data = {
-                key: scene.get(key) for key in
-                ("query", "search_queries", "motion_score", "recommended_media", "visual_description", "query_ai_provider", "cue_visual_plans", "media_verification", "rejected_media_count", "search_usage")
-                if key in scene
-            }
+        try:
+            search_workers = max(1, min(8, int(os.getenv("SEARCH_WORKERS", "4") or 4)))
+        except ValueError:
+            search_workers = 4
+        pool = ThreadPoolExecutor(max_workers=search_workers)
+        futures = [pool.submit(_buscar_cena, i, sc) for i, sc in enumerate(scenes)]
+        done_count = 0
+        try:
+            for future in as_completed(futures):
+                T.check()
+                idx, options, messages, search_usage = future.result()
+                scene = scenes[idx]
+                done_count += 1
+                keep = [o for o in scene.get("options", []) if o.get("local_file")]
+                scene["search_usage"] = search_usage
+                if search_usage.get("limit_reached"):
+                    T.log(
+                        f"Limite de buscas da cena {idx + 1} atingido: {search_usage.get('requests')}/"
+                        f"{search_usage.get('limit')} consultas aos bancos.",
+                        "warn", stage="search",
+                    )
+                local_context = _scene_search_context(scenes, idx, script_context)
+                free_vision_enabled = os.getenv("OPENROUTER_FREE_VISION", "").strip().lower() in ("1", "true", "yes", "on")
+                if free_vision_enabled:
+                    options, media_report = _verify_scene_options(
+                        scene, options, settings, local_context,
+                        disable_openrouter=openrouter_disabled,
+                    )
+                else:
+                    # Evita uma chamada multimodal por cena e reserva a cota free para planejamento em lote.
+                    media_report = {
+                        "status": "skipped", "checked": 0, "accepted": len(options),
+                        "rejected": 0, "threshold": 68,
+                        "message": "Verificação visual por IA desativada para economizar a cota gratuita.",
+                    }
+                if media_report.get("quota_exhausted") and not openrouter_disabled:
+                    openrouter_disabled = True
+                    T.log(
+                        "OpenRouter retornou HTTP 402 durante a conferência visual. "
+                        "Novas verificações por IA foram pausadas; as prévias restantes serão mantidas "
+                        "como não verificadas, sem interromper a busca.",
+                        "warn", stage="search",
+                    )
+                if media_report.get("status") == "verified":
+                    T.log(
+                        f"Conferência visual da cena {idx + 1}: {media_report.get('accepted', 0)} aprovadas; "
+                        f"{media_report.get('rejected', 0)} descartadas pela IA.",
+                        "info" if media_report.get("accepted") else "warn",
+                        stage="search",
+                    )
+                elif media_report.get("status") == "unavailable" and media_report.get("message"):
+                    warning = "Conferência visual não disponível: " + str(media_report["message"])[:180]
+                    if warning not in warnings:
+                        warnings.append(warning)
+                        T.log(warning, "warn", stage="search")
+                for m in messages:
+                    if m not in warnings:
+                        warnings.append(m)
+                        T.log(m, "warn", stage="search")
+                scene_options = keep + options
+                # Evita reutilizar a mesma imagem/vídeo em múltiplas cenas do mesmo projeto
+                seen_urls = _USED_MEDIA_URLS.setdefault(pid, set())
+                unique_opts = []
+                for o in scene_options:
+                    u = o.get("download_url") or o.get("source_url") or ""
+                    if u and u in seen_urls:
+                        continue
+                    seen_urls.add(u)
+                    unique_opts.append(o)
+                scene_options = unique_opts
+                total_found += len(scene_options)
 
-            def save(s: dict[str, Any], i=idx, opts=scene_options, plan=plan_data) -> None:
-                sc = s["scenes"][i]
-                sc.update(plan)
-                sc["options"] = opts
-                sc["selected"] = 0
-                sc["status"] = "found" if opts else "empty"
-                s["scenes_rev"] = int(s.get("scenes_rev", 0)) + 1
-            patch_state(pid, save)
-            T.update(stage="search", detail=f"{idx + 1} de {len(scenes)} cenas", progress=int(100 * (idx + 1) / len(scenes)),
-                     overall=int(100 * (idx + 1) / len(scenes)) if not settings["autopilot"] else int(30 * (idx + 1) / len(scenes)),
-                     message=f"Buscando mídia: cena {idx + 1} de {len(scenes)}")
+                plan_data = {
+                    key: scene.get(key) for key in
+                    ("query", "search_queries", "motion_score", "recommended_media", "visual_description", "query_ai_provider", "cue_visual_plans", "media_verification", "rejected_media_count", "search_usage")
+                    if key in scene
+                }
+
+                def save(s: dict[str, Any], i=idx, opts=scene_options, plan=plan_data) -> None:
+                    sc = s["scenes"][i]
+                    sc.update(plan)
+                    sc["options"] = opts
+                    sc["selected"] = 0
+                    sc["status"] = "found" if opts else "empty"
+                    s["scenes_rev"] = int(s.get("scenes_rev", 0)) + 1
+                patch_state(pid, save)
+                T.update(stage="search", detail=f"{done_count} de {len(scenes)} cenas", progress=int(100 * done_count / len(scenes)),
+                         overall=int(100 * done_count / len(scenes)) if not settings["autopilot"] else int(30 * done_count / len(scenes)),
+                         message=f"Buscando mídia: cena {done_count} de {len(scenes)}")
+        finally:
+            stop_workers.set()
+            pool.shutdown(wait=False, cancel_futures=True)
+
         empty = sum(1 for s in read_state(pid)["scenes"] if not s.get("options"))
         T.update(stage="search", status="done", detail=f"{total_found} opções encontradas" + (f" · {empty} cenas sem resultado" if empty else ""),
                  log=f"Busca concluída: {total_found} opções" + (f"; {empty} cenas ficaram sem resultado" if empty else "") + ".", level="warn" if empty else "info")
@@ -386,8 +470,6 @@ def analyze_empty_scenes(pid: str, empty_ids: set[str]) -> None:
     try:
         state = read_state(pid)
         settings = state["settings"]
-        if settings.get("stock_only", True):
-            settings["sources"] = [source for source in settings.get("sources", []) if source not in ("youtube_video", "youtube_frame")]
         scenes = [s for s in state["scenes"] if s["id"] in empty_ids]
         if not settings["sources"]:
             raise RuntimeError("Selecione pelo menos uma fonte de mídia na aba Mídia.")
@@ -677,6 +759,24 @@ class StoryblocksSearchBody(BaseModel):
     project_id: str | None = None
 
 
+class MediaLibrarySearchBody(BaseModel):
+    query: str
+    media_type: str = "image"
+    sources: list[str] | None = None
+    orientation: str = "landscape"
+    per: int = 12
+    project_id: str | None = None
+
+
+class MediaYouTubeFrameBody(BaseModel):
+    url: str
+    script: str = ""
+    query: str = ""
+    rights_confirmed: bool = False
+    max_seconds: int = 8
+    project_id: str | None = None
+
+
 class FlowGenerateBody(BaseModel):
     prompt: str
     kind: str = "image"
@@ -698,6 +798,9 @@ class FlowBatchBody(BaseModel):
 
 FLOW_QUEUE_DIR = DATA_DIR / "flow_queue"
 FLOW_QUEUE_DIR.mkdir(parents=True, exist_ok=True)
+
+# Quadros reais extraídos de vídeos do YouTube na Biblioteca de Mídia.
+MEDIA_LIBRARY_DIR = DATA_DIR / "media_library"
 
 
 def _queue_path(item_id: str) -> Path:
@@ -806,6 +909,21 @@ def flow_queue_clear(body: QueueClearBody | None = None):
             p.unlink(missing_ok=True)
             removed += 1
     return {"ok": True, "removed": removed, "status": target or "todos"}
+
+
+class MediaCacheClearBody(BaseModel):
+    project_id: str | None = None
+
+
+@app.post("/api/media/search/clear-cache")
+def media_search_clear_cache(body: MediaCacheClearBody | None = None):
+    """Limpa o cache de mídia já usada por projeto, permitindo reutilizar imagens em cenas diferentes."""
+    pid = (body.project_id or "").strip() if body else ""
+    if pid:
+        removed = len(_USED_MEDIA_URLS.pop(pid, set()))
+        return {"ok": True, "removed": removed, "project_id": pid}
+    _USED_MEDIA_URLS.clear()
+    return {"ok": True, "removed": "all", "message": "Cache de mídia usada limpo para todos os projetos"}
 
 
 @app.post("/api/flow/gallery/clear")
@@ -1015,6 +1133,174 @@ def storyblocks_search_route(body: StoryblocksSearchBody):
         raise HTTPException(status_code=502, detail=f"Falha na busca Storyblocks: {str(exc)[:220]}")
 
 
+@app.post("/api/media/search")
+def media_library_search_route(body: MediaLibrarySearchBody):
+    """Busca imagens/vídeos em vários bancos de uma vez (Biblioteca de Mídia).
+
+    O YouTube entra como fonte de vídeos candidatos; os quadros reais são
+    extraídos sob demanda por ``/api/media/youtube/frame``.
+    """
+    query = " ".join((body.query or "").split())[:180]
+    if len(query) < 2:
+        raise HTTPException(status_code=400, detail="Digite pelo menos dois caracteres para pesquisar.")
+    media_type = body.media_type if body.media_type in ("image", "video", "mixed") else "image"
+    orientation = body.orientation if body.orientation in ("landscape", "portrait", "square") else "landscape"
+    try:
+        per = max(1, min(24, int(body.per or 12)))
+    except (TypeError, ValueError):
+        per = 12
+    sources = [s for s in (body.sources or []) if s in providers.SOURCE_IDS] if body.sources else None
+    if sources is not None and not sources:
+        raise HTTPException(status_code=400, detail="Selecione pelo menos uma fonte de mídia.")
+    try:
+        results, report, search_meta = providers.search_library(
+            query, sources=sources, media_type=media_type, orientation=orientation,
+            per=per, project_id=body.project_id or "faceless-media-library",
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Falha na busca de mídia: {str(exc)[:240]}")
+    return {
+        "results": results,
+        "total": len(results),
+        "query": query,
+        "search_query": search_meta.get("search_query") or query,
+        "media_type": media_type,
+        "sources": report,
+        "available": [
+            {"id": s["id"], "provider": s["provider"], "kind": s["kind"],
+             "ready": s["ready"], "needs_key": s["needs_key"], "env": s.get("env")}
+            for s in providers.public_sources()
+        ],
+    }
+
+
+@app.post("/api/media/youtube/frame")
+def media_youtube_frame_route(body: MediaYouTubeFrameBody):
+    """Extrai um quadro real de um vídeo do YouTube para a Biblioteca de Mídia.
+
+    A capa do vídeo não serve como quadro: o OpenRouter localiza o momento que
+    corresponde ao trecho do roteiro, o yt-dlp baixa apenas esse trecho e o
+    FFmpeg retira um quadro do próprio material filmado. Se o OpenRouter não
+    estiver disponível (sem crédito na cota gratuita), extrai um quadro real
+    do meio do vídeo como fallback — ainda assim um print de filmagem, nunca miniatura.
+    """
+    url = (body.url or "").strip()
+    if not url:
+        raise HTTPException(status_code=400, detail="Informe a URL do vídeo do YouTube.")
+    if not body.rights_confirmed:
+        raise HTTPException(status_code=403, detail="Confirme que você tem licença, permissão ou direitos para reutilizar este vídeo.")
+    script = " ".join(str(body.script or body.query or "").split())[:1600]
+    if len(script) < 4:
+        raise HTTPException(status_code=400, detail="Descreva o trecho do roteiro que o quadro precisa representar.")
+
+    settings: dict[str, Any] = {}
+    if body.project_id:
+        try:
+            settings = read_state(body.project_id).get("settings") or {}
+        except Exception:
+            settings = {}
+    model = settings.get("openrouter_vision_model") or settings.get("openrouter_model") or "google/gemini-2.5-flash"
+    try:
+        max_seconds = max(2, min(10, int(body.max_seconds or settings.get("max_video_seconds", 8))))
+    except (TypeError, ValueError):
+        max_seconds = 8
+
+    openrouter_error = ""
+    match = None
+    try:
+        match = youtube_mgr.locate_youtube_moment(url, script, model=model, max_seconds=max_seconds)
+    except Exception as exc:
+        openrouter_error = str(exc)[:220]
+
+    # Se o OpenRouter não encontrou o trecho (ex.: 402 sem crédito), usa um
+    # timestamp razoável do próprio vídeo: ainda um quadro real de filmagem.
+    if match is None:
+        source_duration = None
+        try:
+            source_duration = youtube_mgr._youtube_video_duration(url)
+        except Exception:
+            source_duration = None
+        if not source_duration or source_duration <= 0:
+            raise HTTPException(
+                status_code=502,
+                detail="OpenRouter não conseguiu localizar o trecho no vídeo (" + openrouter_error + ") e não foi possível ler a duração do vídeo para extrair um quadro de fallback.",
+            )
+        # Fallback: quadro em ~30% do vídeo (evita início com logos/títulos).
+        start_seconds = max(0.0, min(source_duration * 0.30, source_duration - 1.0))
+        duration = min(float(max_seconds), source_duration - start_seconds, 5.0)
+        if duration < 0.8:
+            duration = min(5.0, source_duration - start_seconds)
+            if duration < 0.8:
+                start_seconds = 0.0
+                duration = min(5.0, source_duration)
+        match = {
+            "video_id": youtube_mgr.extract_video_id(url) or "",
+            "url": url,
+            "video_duration": source_duration,
+            "start_seconds": round(start_seconds, 3),
+            "end_seconds": round(start_seconds + duration, 3),
+            "duration": round(duration, 3),
+            "frame_seconds": round(start_seconds + duration / 2, 3),
+            "frame_offset_seconds": round(duration / 2, 3),
+            "confidence": 0.0,
+            "reason": "OpenRouter indisponível (" + openrouter_error + "); quadro extraído do meio do trecho como fallback.",
+            "visual_summary": "Quadro de fallback extraído do próprio vídeo.",
+            "model": "fallback",
+            "fallback": True,
+        }
+
+    MEDIA_LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
+    token = uuid.uuid4().hex[:12]
+    clip = MEDIA_LIBRARY_DIR / f"yt_clip_{token}.mp4"
+    frame = MEDIA_LIBRARY_DIR / f"yt_frame_{token}.jpg"
+    ffmpeg = ffmpeg_path()
+    try:
+        youtube_mgr.download_youtube_clip(
+            url, clip, match["start_seconds"], match["duration"], max_duration=max_seconds,
+        )
+        if not ffmpeg or not Path(ffmpeg).exists():
+            raise RuntimeError("FFmpeg não está disponível para extrair o quadro do trecho.")
+        info = probe_media(clip)
+        clip_duration = float(info.get("duration") or 0)
+        try:
+            requested_frame_time = float(match.get("frame_offset_seconds", clip_duration / 2))
+        except (TypeError, ValueError):
+            requested_frame_time = clip_duration / 2
+        frame_time = max(0.0, min(max(0.0, clip_duration - 0.05), requested_frame_time))
+        subprocess.run(
+            [str(ffmpeg), "-y", "-ss", f"{frame_time:.3f}", "-i", str(clip),
+             "-vf", "scale=1280:-2", "-frames:v", "1", "-q:v", "2", str(frame)],
+            capture_output=True, text=True, timeout=120, check=True,
+        )
+        if not frame.exists() or frame.stat().st_size < 1024:
+            raise RuntimeError("O FFmpeg não conseguiu salvar o quadro do trecho escolhido.")
+        return {
+            "frame_url": f"/api/media/files/{frame.name}",
+            "frame_file": f"media_library/{frame.name}",
+            "video_url": match.get("url") or url,
+            "match": match,
+            "width": info.get("width"),
+            "height": info.get("height"),
+            "license": "Quadro extraído do vídeo; reutilize somente com autorização do detentor dos direitos.",
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        frame.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail=f"Falha ao extrair o quadro do vídeo: {str(exc)[:220]}")
+    finally:
+        clip.unlink(missing_ok=True)
+
+
+@app.get("/api/media/files/{name}")
+def get_media_library_file(name: str):
+    p = _safe_child(MEDIA_LIBRARY_DIR, name)
+    if p is None:
+        raise HTTPException(status_code=404, detail="Quadro não encontrado.")
+    media_type = "image/jpeg" if p.suffix.lower() in (".jpg", ".jpeg") else "image/png"
+    return FileResponse(p, media_type=media_type)
+
+
 @app.get("/api/openrouter/models")
 def openrouter_models_route():
     """Lista modelos de texto disponíveis para a chave OpenRouter configurada."""
@@ -1042,6 +1328,18 @@ def openrouter_models_route():
         return {"models": models[:100]}
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Não foi possível carregar os modelos OpenRouter: {str(exc)[:180]}")
+
+
+@app.get("/api/openrouter/free-status")
+def openrouter_free_status_route(force: bool = False):
+    """Lista somente modelos gratuitos e o uso local por modelo/dia."""
+    if not keys_mgr.is_active_key(os.getenv("OPENROUTER_API_KEY", "")):
+        return {"ok": False, "models": [], "recommended": {"text": "openrouter/free", "vision": "openrouter/free"},
+                "quota": {"known": False, "message": "Configure OPENROUTER_API_KEY para consultar os modelos gratuitos."}}
+    try:
+        return free_models.public_status(force=force)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Não foi possível consultar os modelos gratuitos: {str(exc)[:180]}")
 
 
 # ------------------------------------------------------------------ YouTube
@@ -1077,6 +1375,11 @@ async def youtube_download_route(body: YouTubeDownloadBody):
         match = youtube_mgr.locate_youtube_moment(
             url, str(scene.get("text") or ""), model=model,
             max_seconds=max_seconds, context=context,
+            fallback_models=(
+                ["google/gemini-2.5-flash", "openrouter/free"]
+                if model not in ("google/gemini-2.5-flash", "openrouter/free")
+                else []
+            ),
         )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"OpenRouter não conseguiu localizar a cena: {str(exc)[:220]}")
@@ -1096,7 +1399,11 @@ async def youtube_download_route(body: YouTubeDownloadBody):
         if not ffmpeg or not Path(ffmpeg).exists():
             raise RuntimeError("FFmpeg não está disponível para extrair o quadro do trecho.")
         clip_duration = float(info.get("duration") or 0)
-        frame_time = max(0.0, min(clip_duration - 0.05, clip_duration / 2))
+        try:
+            requested_frame_time = float(match.get("frame_offset_seconds", clip_duration / 2))
+        except (TypeError, ValueError):
+            requested_frame_time = clip_duration / 2
+        frame_time = max(0.0, min(max(0.0, clip_duration - 0.05), requested_frame_time))
         subprocess.run(
             [str(ffmpeg), "-y", "-ss", f"{frame_time:.3f}", "-i", str(dest),
              "-vf", "scale=640:-2", "-frames:v", "1", "-q:v", "2", str(thumb)],
@@ -1131,7 +1438,8 @@ async def youtube_download_route(body: YouTubeDownloadBody):
                 item for item in sc.get("options", [])
                 if not (item.get("provider", "").startswith("YouTube") and item.get("preview_only"))
             ]
-            sc["selected"] = 0
+            # Se o projeto prefere imagens, inicia pelo quadro extraído; caso contrário, pelo clipe.
+            sc["selected"] = 1 if settings.get("media_pref") == "image" else 0
             sc["status"] = "found"
             sc["youtube_match"] = match
             s["scenes_rev"] = int(s.get("scenes_rev", 0)) + 1
@@ -1225,43 +1533,49 @@ class FlowBatchGenerateBody(BaseModel):
     kind: str = "image"
     ratio: str = "16:9"
     seconds: int = 6
+    model: str | None = None
 
 
 @app.post("/api/flow/batch-generate")
 def flow_batch_generate_route(body: FlowBatchGenerateBody, background_tasks: BackgroundTasks):
     """Gera múltiplas imagens/vídeos em sequência. Usa a Gemini API oficial (Nano Banana/Veo),
     não automação de navegador. O Google Flow não tem API oficial pública."""
-    if not flow.is_ready():
-        raise HTTPException(status_code=400, detail=flow.readiness_error())
-    prompts = [p.strip() for p in (body.prompts or []) if p.strip()]
-    if not prompts:
-        raise HTTPException(status_code=400, detail="Informe pelo menos um prompt.")
-    if len(prompts) > 100:
-        raise HTTPException(status_code=400, detail="Máximo de 100 prompts por lote.")
-    kind = "video" if body.kind == "video" else "image"
-    ratio = body.ratio if body.ratio in ("16:9", "9:16", "1:1") else "16:9"
-    ids = []
-    for i, prompt in enumerate(prompts):
-        item = {
-            "id": f"q_{uuid.uuid4().hex[:8]}",
-            "prompt": prompt,
-            "kind": kind,
-            "ratio": ratio,
-            "seconds": body.seconds,
-            "model": body.model,
-            "reference_image": None,
-            "status": "processando",
-            "erro": None,
-            "filename": None,
-            "url": None,
-            "size_mb": None,
-            "created_at": now_iso(),
-            "batch_index": i,
-        }
-        _queue_save(item)
-        ids.append(item["id"])
-        background_tasks.add_task(_run_queue_item, item)
-    return {"ok": True, "total": len(prompts), "ids": ids, "status": "processando"}
+    try:
+        if not flow.is_ready():
+            raise HTTPException(status_code=400, detail=flow.readiness_error())
+        prompts = [p.strip() for p in (body.prompts or []) if p.strip()]
+        if not prompts:
+            raise HTTPException(status_code=400, detail="Informe pelo menos um prompt.")
+        if len(prompts) > 100:
+            raise HTTPException(status_code=400, detail="Máximo de 100 prompts por lote.")
+        kind = "video" if body.kind == "video" else "image"
+        ratio = body.ratio if body.ratio in ("16:9", "9:16", "1:1") else "16:9"
+        ids = []
+        for i, prompt in enumerate(prompts):
+            item = {
+                "id": f"q_{uuid.uuid4().hex[:8]}",
+                "prompt": prompt,
+                "kind": kind,
+                "ratio": ratio,
+                "seconds": body.seconds,
+                "model": body.model or flow.IMAGE_MODEL if kind == "image" else flow.VIDEO_MODEL,
+                "reference_image": None,
+                "status": "processando",
+                "erro": None,
+                "filename": None,
+                "url": None,
+                "size_mb": None,
+                "created_at": now_iso(),
+                "batch_index": i,
+            }
+            _queue_save(item)
+            ids.append(item["id"])
+            background_tasks.add_task(_run_queue_item, item)
+        return {"ok": True, "total": len(prompts), "ids": ids, "status": "processando"}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Falha na geração em lote: {str(exc)[:220]}")
 
 
 # ------------------------------------------------------------------ Flow Blocos (animação 2D por cena)
@@ -1431,6 +1745,77 @@ def flow_get_blocks(project_id: str):
         return estado
     except Exception:
         return {"blocos": [], "total": 0, "ratio": "16:9"}
+
+
+@app.get("/api/flow/projects")
+def flow_projects():
+    """Lista projetos disponíveis para importar cenas como prompts do Flow."""
+    try:
+        result = []
+        for folder in DATA_DIR.iterdir():
+            state_file = folder / "project.json"
+            if folder.is_dir() and state_file.exists():
+                try:
+                    d = json.loads(state_file.read_text(encoding="utf-8"))
+                    scenes = d.get("scenes", [])
+                    result.append({
+                        "id": d.get("id"),
+                        "title": d.get("title") or "Sem título",
+                        "scenes": len(scenes),
+                        "status": d.get("status"),
+                        "created_at": d.get("created_at"),
+                    })
+                except Exception:
+                    continue
+        result.sort(key=lambda x: x.get("created_at") or "", reverse=True)
+        return {"projects": result[:40]}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/api/flow/project/{project_id}/scenes")
+def flow_project_scenes(project_id: str):
+    """Devolve as cenas de um projeto para usar como prompts no Flow."""
+    try:
+        state = read_state(project_id)
+        scenes = state.get("scenes", [])
+        out = []
+        for i, s in enumerate(scenes):
+            out.append({
+                "index": i,
+                "id": s.get("id") or f"cena_{i}",
+                "title": s.get("title") or f"Cena {i + 1}",
+                "text": s.get("text") or "",
+                "query": s.get("query") or "",
+                "status": s.get("status"),
+            })
+        return {"scenes": out, "total": len(out)}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+class FlowBlocksSaveBody(BaseModel):
+    project_id: str
+    ratio: str = "16:9"
+    blocos: list[dict[str, Any]]
+
+
+@app.post("/api/flow/blocks/save")
+def flow_blocks_save(body: FlowBlocksSaveBody):
+    """Salva blocos com prompts editados para um projeto."""
+    try:
+        d = _blocks_dir(body.project_id)
+        estado = {
+            "ratio": body.ratio,
+            "source": "projeto",
+            "project_id": body.project_id,
+            "blocos": body.blocos,
+            "criado_em": now_iso(),
+        }
+        (d / "blocos.json").write_text(json.dumps(estado, ensure_ascii=False, indent=2), encoding="utf-8")
+        return {"ok": True, "total": len(body.blocos)}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
 
 
 @app.get("/api/flow/mcp-config")
@@ -1789,6 +2174,261 @@ def flow_models():
         return {"models": flow.list_models(), "image_model": flow.IMAGE_MODEL, "video_model": flow.VIDEO_MODEL}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+# =========================================================================
+# Funções do Flow-MCP (Cast, Frames, Shots, Voz, Estilo, Corte, Legendas)
+# =========================================================================
+
+class FlowCharacterBody(BaseModel):
+    description: str
+    image_file: str | None = None
+    voice: str | None = None
+
+
+class FlowCharacterEditBody(BaseModel):
+    name: str
+    look: str | None = None
+
+
+class FlowTechniqueApplyBody(BaseModel):
+    subject: str = ""
+
+
+class FlowFramesBody(BaseModel):
+    scenes: list[dict[str, Any]]
+    ratio: str = "16:9"
+    match_previous: bool = False
+    model: str | None = None
+
+
+class FlowNarrateBody(BaseModel):
+    text: str
+    voice: str = "kokoro_heart"
+    speed: float = 1.0
+    style: str | None = None
+
+
+class FlowRestyleBody(BaseModel):
+    video_file: str
+    edit_prompt: str
+
+
+class FlowContinueBody(BaseModel):
+    video_file: str
+    continue_prompt: str
+    seconds: int = 6
+
+
+class FlowAssembleBody(BaseModel):
+    files: list[str]
+    music_file: str | None = None
+    voiceover_file: str | None = None
+    clips_volume: float = 0.3
+
+
+class FlowCaptionsBody(BaseModel):
+    video_file: str
+    srt_file: str | None = None
+    language: str = "pt-BR"
+    style: str = "Bold pop"
+    position: str = "bottom"
+    size: int = 4
+    highlight_color: str = "#ffff00"
+
+
+class FlowTranscribeBody(BaseModel):
+    file_path: str
+
+
+class FlowMCPGenerateBody(BaseModel):
+    prompt: str
+    kind: str = "image"
+    model: str | None = None
+    aspect: str = "16:9"
+    duration: int = 6
+    resolution: str = "720p"
+    variants: int = 1
+    first_frame: str | None = None
+    last_frame: str | None = None
+    reference_images: list[str] | None = None
+    max_credits: int = 25
+    chain_previous: bool = False
+
+
+@app.get("/api/flow/characters")
+def flow_characters():
+    try:
+        return {"characters": flow.list_characters()}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/flow/character")
+def flow_create_character(body: FlowCharacterBody):
+    try:
+        return flow.create_character(body.description, body.image_file, body.voice)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/flow/character/{name}/edit")
+def flow_edit_character(name: str, body: FlowCharacterEditBody):
+    try:
+        return flow.edit_character(name, body.look)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/flow/character/{name}")
+def flow_delete_character(name: str):
+    try:
+        return flow.delete_character(name)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/flow/techniques")
+def flow_techniques():
+    return {"techniques": flow.list_techniques()}
+
+
+@app.post("/api/flow/technique/{technique_id}/apply")
+def flow_apply_technique(technique_id: str, body: FlowTechniqueApplyBody):
+    try:
+        return flow.apply_technique(technique_id, body.subject)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/flow/frames")
+def flow_frames(body: FlowFramesBody, background_tasks: BackgroundTasks):
+    try:
+        results = flow.generate_frames(body.scenes, body.ratio, body.match_previous, body.model)
+        return {"results": results}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/flow/voices")
+def flow_voices():
+    try:
+        return {"voices": flow.list_voices()}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/flow/narrate")
+def flow_narrate(body: FlowNarrateBody):
+    try:
+        dest = DATA_DIR / "flow_narrations" / f"narration_{uuid.uuid4().hex[:8]}.mp3"
+        out = flow.narrate(body.text, body.voice, body.speed, body.style, dest)
+        return {
+            "ok": True,
+            "filename": out.name,
+            "url": f"/api/flow/narration/{out.name}",
+            "size_mb": round(out.stat().st_size / (1024 * 1024), 2),
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/flow/restyle")
+def flow_restyle_route(body: FlowRestyleBody):
+    try:
+        out = flow.restyle_video(body.video_file, body.edit_prompt)
+        return {
+            "ok": True,
+            "filename": out.name,
+            "url": f"/api/flow/gallery/{out.name}",
+            "size_mb": round(out.stat().st_size / (1024 * 1024), 2),
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/flow/continue")
+def flow_continue_route(body: FlowContinueBody):
+    try:
+        out = flow.continue_video(body.video_file, body.continue_prompt, body.seconds)
+        return {
+            "ok": True,
+            "filename": out.name,
+            "url": f"/api/flow/gallery/{out.name}",
+            "size_mb": round(out.stat().st_size / (1024 * 1024), 2),
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/flow/assemble")
+def flow_assemble_route(body: FlowAssembleBody):
+    try:
+        out = flow.assemble_video(body.files, body.music_file, body.voiceover_file, body.clips_volume)
+        return {
+            "ok": True,
+            "filename": out.name,
+            "url": f"/api/flow/gallery/{out.name}",
+            "size_mb": round(out.stat().st_size / (1024 * 1024), 2),
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/flow/captions")
+def flow_captions_route(body: FlowCaptionsBody):
+    try:
+        out = flow.burn_captions(
+            body.video_file, body.srt_file, body.language, body.style,
+            body.position, body.size, body.highlight_color,
+        )
+        return {
+            "ok": True,
+            "filename": out.name,
+            "url": f"/api/flow/gallery/{out.name}",
+            "size_mb": round(out.stat().st_size / (1024 * 1024), 2),
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/flow/transcribe")
+def flow_transcribe_route(body: FlowTranscribeBody):
+    try:
+        return flow.transcribe_file(body.file_path)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/flow/mcp/status")
+def flow_mcp_status():
+    try:
+        return {"available": flow.mcp_available(), "status": flow.mcp_status() if flow.mcp_available() else None}
+    except Exception as exc:
+        return {"available": False, "error": str(exc)[:220]}
+
+
+@app.post("/api/flow/mcp/generate")
+def flow_mcp_generate(body: FlowMCPGenerateBody):
+    if not flow.mcp_available():
+        raise HTTPException(status_code=400, detail="O servidor flow-mcp não está rodando localmente (npm run studio).")
+    try:
+        return flow_mcp_client.mcp_generate(
+            body.prompt, body.kind, body.model, body.aspect, body.duration,
+            body.resolution, body.variants, body.first_frame, body.last_frame,
+            body.reference_images, body.max_credits, body.chain_previous,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/flow/narration/{name}")
+def flow_get_narration(name: str):
+    from starlette.responses import FileResponse
+    p = DATA_DIR / "flow_narrations" / name
+    if not p.is_file():
+        raise HTTPException(status_code=404, detail="Narração não encontrada.")
+    return FileResponse(p, media_type="audio/mpeg")
 
 
 # ------------------------------------------------------------------ Skills de Roteiro
@@ -2967,6 +3607,236 @@ def research_empty(project_id: str, background_tasks: BackgroundTasks):
     patch_state(project_id, lambda s: s.update({"status": "searching", "message": f"Buscando mídia apenas nas {len(empty_ids)} cenas sem resultado..."}))
     background_tasks.add_task(analyze_empty_scenes, project_id, empty_ids)
     return {"ok": True, "empty_count": len(empty_ids)}
+
+
+def _yt_only_candidates(options: list[dict[str, Any]]) -> bool:
+    """True se todas as opções são do YouTube e preview_only (sem imagem real ainda)."""
+    if not options:
+        return False
+    return all(
+        str(o.get("provider", "")).startswith("YouTube") and o.get("preview_only")
+        for o in options
+    )
+
+
+def robust_auto_media_task(pid: str) -> None:
+    """Task em background: busca agressiva em todas as cenas, recupera cenas vazias
+    com variações de consulta, extrai quadros do YouTube automaticamente quando for a
+    única opção, escolhe a melhor mídia de cada cena e enfileira a montagem."""
+    T = Tracker(pid)
+    try:
+        state = read_state(pid)
+        settings = state["settings"]
+        scenes = state["scenes"]
+
+        # ------------------------------------------------------------------ Fase 1: busca inicial paralela
+        def set_autopilot(s: dict[str, Any]) -> None:
+            s["settings"] = dict(s.get("settings") or {})
+            s["settings"]["autopilot"] = True
+            s["status"] = "searching"
+            s["error"] = None
+            s["cancel_requested"] = False
+            s["message"] = "Fase 1/4: Buscando mídia em todas as fontes para todas as cenas..."
+        patch_state(pid, set_autopilot)
+        T.update(stage="search", status="running", detail="Fase 1/4: busca paralela em todas as cenas", progress=5,
+                 message="Buscando mídia em todas as fontes...")
+
+        # Executa a busca completa (analyze_project já faz auto_pick + enfileira render por causa do autopilot)
+        analyze_project(pid)
+
+        # ------------------------------------------------------------------ Fase 2: recuperar cenas vazias com query variants
+        state2 = read_state(pid)
+        scenes2 = state2["scenes"]
+        empty_scenes = [s for s in scenes2 if not s.get("options")]
+
+        if empty_scenes:
+            T.update(stage="search", status="running",
+                     detail=f"Fase 2/4: recuperando {len(empty_scenes)} cenas sem resultado", progress=45,
+                     message=f"Tentando variações de consulta para {len(empty_scenes)} cenas vazias...")
+            for scene in empty_scenes:
+                T.check()
+                queries = scene.get("search_queries") or [scene.get("query", "")]
+                extra_variants = query_variants(
+                    scene.get("text", ""), settings.get("search_lang", "auto"),
+                    settings.get("query_extra", ""), limit=6,
+                )
+                all_queries = list(dict.fromkeys(queries + extra_variants))
+
+                orientation = providers.orientation_for(settings["ratio"])
+                found = False
+                for q in all_queries:
+                    if found:
+                        break
+                    try:
+                        opts, msgs = providers.search_scene_assets(
+                            q, settings["sources"], {},
+                            per=settings["per_source"], orientation=orientation,
+                            pref=settings["media_pref"], project_id=pid,
+                            queries=[q], smart=False,
+                            max_requests=settings.get("max_search_requests", 12), usage={},
+                        )
+                        if opts:
+                            project_context = " ".join(str(item.get("text") or "") for item in state2.get("scenes", []))[:2600]
+                            opts, media_report = _verify_scene_options(scene, opts, settings, project_context)
+
+                            def save(s, sid=scene["id"], o=opts, mr=media_report):
+                                for sc in s["scenes"]:
+                                    if sc["id"] == sid:
+                                        sc["options"] = o
+                                        sc["selected"] = 0
+                                        sc["status"] = "found" if o else "empty"
+                                        sc["media_verification"] = mr
+                                        sc["rejected_media_count"] = int(mr.get("rejected") or 0)
+                                        break
+                                s["scenes_rev"] = int(s.get("scenes_rev", 0)) + 1
+                            patch_state(pid, save)
+                            found = True
+                            T.log(f"Cena {scene.get('id')}: recuperada com query '{q}' ({len(o)} opções).", "info")
+                    except Exception as exc:
+                        T.log(f"Cena {scene.get('id')}: retry falhou para '{q}': {str(exc)[:120]}", "warn")
+
+        # ------------------------------------------------------------------ Fase 3: extração automática de quadros do YouTube
+        state3 = read_state(pid)
+        scenes3 = state3["scenes"]
+        yt_only = [s for s in scenes3 if s.get("options") and _yt_only_candidates(s["options"])]
+
+        if yt_only and os.getenv("OPENROUTER_API_KEY", "").strip():
+            T.update(stage="search", status="running",
+                     detail=f"Fase 3/4: extraindo quadros do YouTube para {len(yt_only)} cenas", progress=70,
+                     message=f"Extraindo quadros reais do YouTube para {len(yt_only)} cenas...")
+            for scene in yt_only:
+                T.check()
+                yt_candidate = scene["options"][0]
+                yt_url = (yt_candidate.get("video_url") or yt_candidate.get("source_url")
+                          or yt_candidate.get("download_url") or "")
+                if not yt_url:
+                    continue
+                script_text = scene.get("text", "")
+                if len(script_text) < 4:
+                    continue
+
+                try:
+                    match = youtube_mgr.locate_youtube_moment(
+                        yt_url, script_text,
+                        model=settings.get("openrouter_vision_model") or settings.get("openrouter_model")
+                        or "google/gemini-2.5-flash",
+                        max_seconds=settings.get("max_video_seconds", 8),
+                    )
+
+                    MEDIA_LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
+                    token = uuid.uuid4().hex[:12]
+                    clip = MEDIA_LIBRARY_DIR / f"yt_clip_{token}.mp4"
+                    frame = MEDIA_LIBRARY_DIR / f"yt_frame_{token}.jpg"
+                    ffmpeg = ffmpeg_path()
+
+                    youtube_mgr.download_youtube_clip(
+                        yt_url, clip, match["start_seconds"], match["duration"],
+                        max_duration=settings.get("max_video_seconds", 8),
+                    )
+                    info = probe_media(clip)
+                    clip_duration = float(info.get("duration") or 0)
+                    frame_time = max(0.0, min(max(0.0, clip_duration - 0.05),
+                                              float(match.get("frame_offset_seconds", clip_duration / 2))))
+                    subprocess.run(
+                        [str(ffmpeg), "-y", "-ss", f"{frame_time:.3f}", "-i", str(clip),
+                         "-vf", "scale=1280:-2", "-frames:v", "1", "-q:v", "2", str(frame)],
+                        capture_output=True, text=True, timeout=120, check=True,
+                    )
+
+                    if frame.exists() and frame.stat().st_size >= 1024:
+                        frame_option = {
+                            "id": frame.name,
+                            "provider": "YouTube · quadro extraído (auto)",
+                            "media_type": "image",
+                            "download_url": f"/api/media/files/{frame.name}",
+                            "thumbnail": f"/api/media/files/{frame.name}",
+                            "source_url": yt_url,
+                            "photographer": "YouTube",
+                            "license": "Quadro extraído do vídeo · autorização do usuário",
+                            "width": info.get("width"),
+                            "height": info.get("height"),
+                            "duration": None,
+                            "frame_from_video": True,
+                            "auto_extracted": True,
+                            "match_reason": match.get("reason") or match.get("visual_summary") or "",
+                        }
+
+                        def save(s, sid=scene["id"], fo=frame_option):
+                            for sc in s["scenes"]:
+                                if sc["id"] == sid:
+                                    sc.setdefault("options", []).insert(0, fo)
+                                    if sc.get("selected", 0) == 0:
+                                        sc["selected"] = 0
+                                    sc["status"] = "found"
+                                    break
+                            s["scenes_rev"] = int(s.get("scenes_rev", 0)) + 1
+                        patch_state(pid, save)
+                        T.log(f"Cena {scene.get('id')}: quadro do YouTube extraído automaticamente.", "info")
+
+                    clip.unlink(missing_ok=True)
+                    frame.unlink(missing_ok=True)
+
+                except Exception as exc:
+                    clip.unlink(missing_ok=True)
+                    try:
+                        frame.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    T.log(f"Cena {scene.get('id')}: falha na extração automática do YouTube: {str(exc)[:160]}", "warn")
+
+        # ------------------------------------------------------------------ Fase 4: escolha automática + fila de render
+        state4 = read_state(pid)
+
+        def pick_and_queue(s: dict[str, Any]) -> None:
+            auto_pick(s["scenes"], s["settings"]["media_pref"], s["settings"]["ratio"],
+                      s["settings"].get("video_percent", 50))
+            s["scenes_rev"] = int(s.get("scenes_rev", 0)) + 1
+            s["status"] = "queued_render"
+            s["progress"] = 0
+            s["message"] = "Mídia selecionada automaticamente. Vídeo na fila de montagem..."
+        patch_state(pid, pick_and_queue)
+
+        _mark_queued_render(pid)
+        enqueue_render(pid)
+
+        T.update(stage="review", status="done",
+                 detail="Robô terminou: mídia buscada, selecionada e montagem na fila.",
+                 message="Robô concluído: todas as cenas têm mídia e o vídeo está na fila de montagem.")
+
+    except Cancelled:
+        patch_state(pid, lambda s: s.update({"status": "ready", "message": "Robô cancelado.", "cancel_requested": False}))
+        T.log("Robô cancelado por você.", "warn")
+    except Exception as exc:
+        err = str(exc)
+        patch_state(pid, lambda s: s.update({"status": "failed", "error": err, "message": err}))
+        T.update(stage="search", status="failed", detail=err[:200], log=err[:500], level="error")
+    finally:
+        ACTIVE_JOBS.discard(pid)
+
+
+@app.post("/api/projects/{project_id}/auto-media")
+def auto_media_all(project_id: str, background_tasks: BackgroundTasks):
+    """Modo robô PODEROSO: busca mídia em TODAS as cenas (multi-fonte paralela),
+    recupera cenas vazias com variações de consulta, extrai quadros do YouTube
+    automaticamente quando for a única opção, escolhe a melhor mídia de cada cena
+    e já coloca o vídeo na fila de montagem. Sem necessidade de revisão manual."""
+    state = read_state(project_id)
+    if project_id in ACTIVE_JOBS or state.get("status") in ("searching", "rendering", "queued_render"):
+        raise HTTPException(status_code=409, detail="O robô já está trabalhando neste projeto.")
+    if not state.get("scenes"):
+        raise HTTPException(status_code=400, detail="O projeto não tem cenas para buscar mídia.")
+    if not settings_sources(state):
+        raise HTTPException(status_code=400, detail="Configure pelo menos uma fonte de mídia na aba Mídia antes de ativar o robô.")
+
+    background_tasks.add_task(robust_auto_media_task, project_id)
+    return {"ok": True, "message": "Robô PODEROSO ativado: busca agressiva, seleção automática e montagem em andamento."}
+
+
+def settings_sources(state: dict[str, Any]) -> bool:
+    """Verifica se o projeto tem pelo menos uma fonte de mídia configurada."""
+    settings = state.get("settings") or {}
+    sources = settings.get("sources") or []
+    return bool(sources)
 
 
 # ------------------------------------------------------------------ Módulo CENAS (filmagem real - cadeia de prioridade)

@@ -9,10 +9,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import requests
 
+import free_models
 from scenes import parse_srt, group_cues, _scene
 from styles import PACING
 
@@ -99,17 +103,135 @@ def parse_srt_to_cenas(srt_text: str) -> list[dict[str, Any]]:
     return cenas
 
 
-def _parse_json_plan(raw: str) -> dict[str, Any] | None:
-    """Extrai um objeto JSON do texto devolvido por um provedor LLM."""
-    raw = (raw or "").strip()
-    first, last = raw.find("{"), raw.rfind("}")
-    if first < 0 or last <= first:
+CUES_POR_CHAMADA = 15   # blocos SRT por chamada de LLM (evita resposta truncada)
+LOTES_PARALELOS = 3     # chamadas de LLM simultâneas dentro de uma cena grande
+LIMITE_FALHAS = 3       # falhas seguidas até "desligar" um provedor por um tempo
+PAUSA_PROVEDOR = 300.0  # segundos que o provedor fica desligado após o limite
+PAUSA_SEM_CREDITO = 1800.0
+
+# Disjuntor: se o provedor falha várias vezes seguidas, para de tentar por alguns minutos
+# e usa o próximo/fallback local na hora, em vez de esperar timeout a cada lote.
+_BREAKER_LOCK = threading.Lock()
+_BREAKER: dict[str, dict[str, float]] = {
+    "openrouter": {"falhas": 0, "ate": 0.0},
+    "gemini": {"falhas": 0, "ate": 0.0},
+}
+
+
+def _breaker_aberto(nome: str) -> bool:
+    with _BREAKER_LOCK:
+        return time.time() < _BREAKER[nome]["ate"]
+
+
+def _breaker_registrar(nome: str, ok: bool, pausa: float | None = None) -> None:
+    with _BREAKER_LOCK:
+        b = _BREAKER[nome]
+        if ok:
+            b["falhas"] = 0
+            return
+        b["falhas"] += 1
+        if pausa is not None:
+            b["ate"] = time.time() + pausa
+        elif b["falhas"] >= LIMITE_FALHAS:
+            b["ate"] = time.time() + PAUSA_PROVEDOR
+            b["falhas"] = 0
+
+_STOPWORDS = {
+    "a", "o", "e", "de", "do", "da", "dos", "das", "em", "no", "na", "nos", "nas", "um", "uma", "uns", "umas",
+    "para", "por", "com", "sem", "que", "se", "não", "nao", "é", "foi", "ser", "era", "são", "mais", "mas",
+    "como", "ao", "aos", "à", "às", "ou", "seu", "sua", "seus", "suas", "ele", "ela", "eles", "elas", "isso",
+    "esse", "essa", "este", "esta", "já", "só", "também", "então", "quando", "muito", "pelo", "pela", "até",
+    "the", "an", "and", "of", "to", "in", "on", "at", "is", "was", "are", "for", "with", "that", "this",
+    "it", "he", "she", "they", "his", "her", "their", "but", "or", "as", "by", "from", "be", "had", "have",
+}
+
+
+def _consultas_locais(texto: str, limite: int = 3) -> list[str]:
+    """Consultas curtas extraídas do próprio texto (sem LLM): ignora stopwords e junta termos-chave."""
+    palavras = re.findall(r"[A-Za-zÀ-ÿ0-9]+", str(texto or ""))
+    uteis: list[str] = []
+    for p in palavras:
+        if p.lower() in _STOPWORDS or len(p) < 3:
+            continue
+        if p.lower() not in (u.lower() for u in uteis):
+            uteis.append(p)
+    if not uteis:
+        return [" ".join(str(texto or "").split())[:60]] if str(texto or "").strip() else []
+    consultas = [" ".join(uteis[:5])]
+    if len(uteis) > 2:
+        consultas.append(" ".join(uteis[:2]))
+        consultas.append(" ".join(uteis[-3:]))
+    vistos: list[str] = []
+    for c in consultas:
+        if c and c not in vistos:
+            vistos.append(c)
+    return vistos[:limite]
+
+
+def _reparar_json_truncado(text: str) -> str | None:
+    """Fecha um JSON cortado no meio (max_tokens): volta ao último valor completo e fecha colchetes/chaves."""
+    stack: list[str] = []
+    in_str = False
+    esc = False
+    ultimo_ok: tuple[int, list[str]] | None = None
+    for i, ch in enumerate(text):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append("}" if ch == "{" else "]")
+        elif ch in "}]":
+            if stack:
+                stack.pop()
+            ultimo_ok = (i, list(stack))
+    if not stack:
+        return text
+    if ultimo_ok is None:
         return None
+    pos, restante = ultimo_ok
+    return text[:pos + 1] + "".join(reversed(restante))
+
+
+def _extract_json_object(raw: str) -> dict[str, Any] | None:
+    """Extrai um objeto JSON de respostas de LLM: tolera ```json, <think>, texto extra e JSON truncado."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S | re.I).strip()
+    fence = re.search(r"```(?:json)?\s*(.*?)(?:```|$)", text, flags=re.S | re.I)
+    if fence and "{" in fence.group(1):
+        text = fence.group(1).strip()
+    start = text.find("{")
+    if start < 0:
+        return None
+    text = text[start:]
+    text = re.sub(r",\s*([}\]])", r"\1", text)
     try:
-        value = json.loads(raw[first:last + 1])
+        value, _ = json.JSONDecoder().raw_decode(text)
+        return value if isinstance(value, dict) else None
     except json.JSONDecodeError:
-        return None
-    if not isinstance(value, dict):
+        pass
+    reparado = _reparar_json_truncado(text)
+    if reparado:
+        try:
+            value = json.loads(re.sub(r",\s*([}\]])", r"\1", reparado))
+            return value if isinstance(value, dict) else None
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
+def _parse_json_plan(raw: str) -> dict[str, Any] | None:
+    """Extrai o plano visual do texto devolvido por um provedor LLM."""
+    value = _extract_json_object(raw)
+    if value is None:
         return None
     queries = value.get("consultas") or value.get("queries") or []
     if isinstance(queries, str):
@@ -146,6 +268,12 @@ def _parse_json_plan(raw: str) -> dict[str, Any] | None:
                 "recommended_media": cue_media,
                 "motion_score": cue_motion,
             })
+    # Se o modelo só devolveu cue_plans (sem "consultas" globais), aproveita as consultas dos blocos.
+    if not queries:
+        for cp in cue_plans:
+            for q in cp["consultas"]:
+                if q not in queries:
+                    queries.append(q)
     return {
         "palavras_chave": [str(x)[:50] for x in keywords[:6]],
         "consultas": queries[:4],
@@ -156,38 +284,89 @@ def _parse_json_plan(raw: str) -> dict[str, Any] | None:
     }
 
 
+def _completar_cue_plans(plan: dict[str, Any], cue_texts: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """Garante um cue_plan válido para cada cue: religa ids por posição e preenche faltas com consultas locais."""
+    cues = list(cue_texts or [])[:40]
+    if not cues:
+        return plan
+    planos = list(plan.get("cue_plans") or [])
+    ids = [str(c.get("id") or "") for c in cues]
+    por_id = {p.get("cue_id"): p for p in planos if p.get("cue_id")}
+    if not any(i in por_id for i in ids) and len(planos) == len(cues):
+        # O modelo usou outros ids (ex.: "1", "cue-1"); casa por ordem.
+        for p, i in zip(planos, ids):
+            p["cue_id"] = i
+        por_id = {p["cue_id"]: p for p in planos}
+    final: list[dict[str, Any]] = []
+    for cue, cid in zip(cues, ids):
+        p = por_id.get(cid)
+        if not p or not p.get("consultas"):
+            fala = str(cue.get("text") or "")
+            p = {
+                "cue_id": cid,
+                "consultas": _consultas_locais(fala, 2),
+                "descricao_visual": (p or {}).get("descricao_visual") or fala[:180],
+                "recommended_media": (p or {}).get("recommended_media") or plan.get("recommended_media", "video"),
+                "motion_score": (p or {}).get("motion_score", plan.get("motion_score", 50)),
+            }
+        final.append(p)
+    plan["cue_plans"] = final
+    return plan
+
+
 def _openrouter_plan(prompt: str, model: str | None = None) -> dict[str, Any] | None:
     key = (os.getenv("OPENROUTER_API_KEY") or "").strip()
     if not key:
         return None
-    selected_model = (model or os.getenv("OPENROUTER_MODEL") or "google/gemini-2.5-flash").strip()
-    if not selected_model:
-        selected_model = "google/gemini-2.5-flash"
-    response = requests.post(
-        "https://openrouter.ai/api/v1/chat/completions",
-        headers={
-            "Authorization": f"Bearer {key}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": "http://localhost:3000",
-            "X-OpenRouter-Title": "Faceless Studio",
-        },
-        json={
-            "model": selected_model,
-            "messages": [
-                {"role": "system", "content": "Responda somente com JSON válido. Não invente fatos sobre a cena."},
-                {"role": "user", "content": prompt},
-            ],
-            "temperature": 0.25,
-            "max_tokens": 3500,
-        },
-        timeout=(15, 45),
-    )
-    response.raise_for_status()
-    payload = response.json()
-    content = (((payload.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
-    if isinstance(content, list):
-        content = " ".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
-    return _parse_json_plan(str(content))
+    selected_model = free_models.choose("text", preferred=model)
+    free_models.record(selected_model, "text")
+    headers = {
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+        "HTTP-Referer": "http://localhost:3000",
+        "X-OpenRouter-Title": "Faceless Studio",
+    }
+    base_body = {
+        "model": selected_model,
+        "messages": [
+            {"role": "system", "content": "Responda somente com JSON válido, sem markdown e sem texto extra. Não invente fatos sobre a cena."},
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.2,
+        "max_tokens": 6000,  # modelos "reasoning" gastam tokens pensando; 3500 truncava o JSON
+    }
+    motivo = "sem conteúdo"
+    # Tentativa 1: response_format=json_object. Tentativa 2: sem ele (nem todo modelo free aceita).
+    for tentativa, extra in enumerate(({"response_format": {"type": "json_object"}}, {})):
+        response = requests.post(
+            "https://openrouter.ai/api/v1/chat/completions",
+            headers=headers, json={**base_body, **extra}, timeout=(10, 40),
+        )
+        if response.status_code == 400 and extra:
+            motivo = "modelo não aceita response_format"
+            continue
+        if response.status_code == 429 and tentativa == 0:
+            time.sleep(2)
+            motivo = "HTTP 429 (limite do modelo free)"
+            continue
+        response.raise_for_status()
+        payload = response.json()
+        if isinstance(payload, dict) and payload.get("error") and not payload.get("choices"):
+            raise RuntimeError(f"OpenRouter erro: {str(payload['error'])[:150]}")
+        choice = (payload.get("choices") or [{}])[0]
+        message = choice.get("message") or {}
+        content = message.get("content") or ""
+        if isinstance(content, list):
+            content = " ".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
+        if not str(content).strip():
+            # Alguns modelos free devolvem a resposta só no campo de raciocínio.
+            content = message.get("reasoning") or message.get("reasoning_content") or ""
+        plan = _parse_json_plan(str(content))
+        if plan and (plan["consultas"] or any(cp["consultas"] for cp in plan["cue_plans"])):
+            return plan
+        motivo = f"finish_reason={choice.get('finish_reason')}; início da resposta: {str(content).strip()[:90]!r}"
+        break  # resposta recebida mas inútil: repetir só gasta tempo; segue para o próximo provedor
+    raise RuntimeError(f"OpenRouter sem consultas visuais válidas ({motivo})")
 
 
 def gerar_consultas_para_cena(
@@ -197,11 +376,38 @@ def gerar_consultas_para_cena(
     contexto: str = "",
     model: str | None = None,
     cue_texts: list[dict[str, Any]] | None = None,
+    usar_openrouter: bool = True,
+    usar_gemini: bool = True,
+    _interno: bool = False,
 ) -> dict[str, Any]:
     """Gera consultas para a cena e um plano visual independente para cada cue SRT.
 
     A cena fornece contexto, mas cada cue mantém sua fala e timestamps originais.
+    Cenas com muitos cues são processadas em lotes de CUES_POR_CHAMADA para que a
+    resposta do LLM não seja truncada.
     """
+    if not _interno and len(cue_texts or []) > CUES_POR_CHAMADA:
+        todos = list(cue_texts or [])
+        partes: list[dict[str, Any]] = []
+        cue_plans_total: list[dict[str, Any]] = []
+        lotes = [todos[i:i + CUES_POR_CHAMADA] for i in range(0, len(todos), CUES_POR_CHAMADA)]
+
+        def _um_lote(lote: list[dict[str, Any]]) -> dict[str, Any]:
+            return gerar_consultas_para_cena(
+                texto, idioma=idioma, max_consultas=max_consultas, contexto=contexto, model=model,
+                cue_texts=lote, usar_openrouter=usar_openrouter, usar_gemini=usar_gemini, _interno=True,
+            )
+
+        with ThreadPoolExecutor(max_workers=max(1, min(LOTES_PARALELOS, len(lotes)))) as pool:
+            partes = list(pool.map(_um_lote, lotes))  # mantém a ordem dos cues
+        for parte in partes:
+            cue_plans_total.extend(parte.get("cue_plans") or [])
+        base = dict(next((p for p in partes if p.get("provider") != "fallback"), partes[0]))
+        base["cue_plans"] = cue_plans_total
+        base["lotes"] = len(partes)
+        base["openrouter_quota_exhausted"] = any(p.get("openrouter_quota_exhausted") for p in partes)
+        return base
+
     if idioma == "auto":
         idioma = _detect_lang(str(texto or "") + " " + str(contexto or ""))
 
@@ -229,58 +435,91 @@ def gerar_consultas_para_cena(
         f"TRECHO ATUAL DA CENA: {str(texto)[:1200]}\n\n"
         "BLOCOS SRT INDIVIDUAIS (cada bloco precisa de sua própria interpretação e consultas; não misture as falas):\n"
         f"{json.dumps([{'cue_id': str(c.get('id') or ''), 'inicio': c.get('start'), 'fim': c.get('end'), 'fala': str(c.get('text') or '')[:500]} for c in (cue_texts or [])[:40]], ensure_ascii=False)}\n\n"
+        "Responda SOMENTE com o JSON, sem markdown, sem comentários e sem texto antes ou depois. "
         "Inclua cue_plans como uma lista com um item para CADA cue recebido. Cada item deve conter cue_id, consultas (1 a 3 buscas específicas), descricao_visual, motion_score e recommended_media. "
         "A consulta de cada cue deve corresponder àquela fala; use contexto global e vizinhos apenas para desambiguar. "
         'Formato: {"palavras_chave":["..."],"consultas":["...","..."],"descricao_visual":"...","motion_score":65,"recommended_media":"video","cue_plans":[{"cue_id":"cue-0001","consultas":["..."],"descricao_visual":"...","motion_score":70,"recommended_media":"video"}]}'
     )
 
-    # Primeiro tenta OpenRouter. Erros de rede, crédito ou modelo não interrompem o projeto.
+    # Primeiro tenta OpenRouter. HTTP 402 sinaliza falta de créditos/limite de cobrança;
+    # nesse caso o chamador pausa novas chamadas durante o restante desta busca.
     openrouter_error = "OPENROUTER_API_KEY não configurada"
-    try:
-        plan = _openrouter_plan(instrucao, model=model)
-        if plan and plan.get("consultas"):
-            plan["consultas"] = plan["consultas"][:max(1, min(4, max_consultas))]
-            plan["provider"] = "openrouter"
-            return plan
-        openrouter_error = "OpenRouter respondeu sem consultas visuais válidas."
-    except Exception as exc:
-        openrouter_error = str(exc)[:180]
+    openrouter_quota_exhausted = False
+    if usar_openrouter and _breaker_aberto("openrouter"):
+        openrouter_error = "OpenRouter desligado por alguns minutos após falhas seguidas; usando Gemini ou termos locais."
+    elif usar_openrouter:
+        try:
+            plan = _openrouter_plan(instrucao, model=model)
+            if plan and plan.get("consultas"):
+                plan["consultas"] = plan["consultas"][:max(1, min(4, max_consultas))]
+                plan["provider"] = "openrouter"
+                _breaker_registrar("openrouter", True)
+                return _completar_cue_plans(plan, cue_texts)
+            _breaker_registrar("openrouter", False)
+            openrouter_error = "OPENROUTER_API_KEY não configurada" if not (os.getenv("OPENROUTER_API_KEY") or "").strip() else "OpenRouter respondeu sem consultas visuais válidas."
+        except Exception as exc:
+            response = getattr(exc, "response", None)
+            status_code = getattr(response, "status_code", None)
+            error_text = str(exc).lower()
+            # Só HTTP 402 real (ou a frase) indica falta de créditos; "402" solto no texto do erro não conta.
+            openrouter_quota_exhausted = status_code == 402 or "payment required" in error_text
+            _breaker_registrar("openrouter", False, PAUSA_SEM_CREDITO if openrouter_quota_exhausted else None)
+            if openrouter_quota_exhausted:
+                openrouter_error = "HTTP 402 Payment Required: saldo ou limite de créditos do OpenRouter insuficiente."
+            else:
+                openrouter_error = str(exc)[:180]
+    else:
+        openrouter_error = "OpenRouter pausado nesta busca após HTTP 402; usando Gemini ou termos locais."
 
     # Fallback: Gemini, mantendo o mesmo formato editorial.
     chave = _gemini_key()
-    if chave:
+    if chave and usar_gemini and not _breaker_aberto("gemini"):
         corpo = {
             "contents": [{"parts": [{"text": instrucao}]}],
-            "generationConfig": {"temperature": 0.35},
+            "generationConfig": {
+                "temperature": 0.3,
+                "responseMimeType": "application/json",
+                "maxOutputTokens": 8192,
+            },
         }
         try:
             resp = requests.post(
                 f"{API}/models/{TEXT_MODEL}:generateContent",
-                headers=_headers(), json=corpo, timeout=(20, 60),
+                headers=_headers(), json=corpo, timeout=(10, 45),
             )
             if resp.ok:
                 dados = resp.json()
                 partes = ((dados.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
-                texto_saida = next((parte.get("text", "") for parte in partes if parte.get("text")), "")
+                texto_saida = "".join(parte.get("text", "") for parte in partes if parte.get("text") and not parte.get("thought"))
                 plan = _parse_json_plan(texto_saida)
                 if plan and plan.get("consultas"):
                     plan["consultas"] = plan["consultas"][:max(1, min(4, max_consultas))]
                     plan["provider"] = "gemini"
                     plan["fallback_reason"] = openrouter_error
-                    return plan
-        except Exception:
-            pass
+                    plan["openrouter_quota_exhausted"] = openrouter_quota_exhausted or not usar_openrouter
+                    _breaker_registrar("gemini", True)
+                    return _completar_cue_plans(plan, cue_texts)
+                _breaker_registrar("gemini", False)
+                openrouter_error += f" | Gemini também sem consultas válidas (início: {texto_saida.strip()[:60]!r})"
+            else:
+                _breaker_registrar("gemini", False, PAUSA_SEM_CREDITO if resp.status_code in (402, 429) else None)
+                openrouter_error += f" | Gemini HTTP {resp.status_code}"
+        except Exception as exc:
+            _breaker_registrar("gemini", False)
+            openrouter_error += f" | Gemini erro: {str(exc)[:80]}"
 
+    # Último recurso: termos extraídos localmente (sem stopwords), por cena e por cue.
+    consultas_cena = _consultas_locais(texto, max(1, min(4, max_consultas)))
     return {
-        "palavras_chave": re.findall(r"[A-Za-zÀ-ÿ0-9]+", texto)[:6],
-        "consultas": [str(texto)[:80]],
+        "palavras_chave": [w for w in re.findall(r"[A-Za-zÀ-ÿ0-9]+", str(texto)) if w.lower() not in _STOPWORDS and len(w) > 2][:6],
+        "consultas": consultas_cena or [str(texto)[:80]],
         "descricao_visual": str(texto)[:160],
         "motion_score": 50,
         "recommended_media": "video",
         "cue_plans": [
             {
                 "cue_id": str(cue.get("id") or ""),
-                "consultas": [str(cue.get("text") or "")[:80]],
+                "consultas": _consultas_locais(str(cue.get("text") or ""), 2) or [str(cue.get("text") or "")[:80]],
                 "descricao_visual": str(cue.get("text") or "")[:180],
                 "recommended_media": "video",
                 "motion_score": 50,
@@ -289,6 +528,7 @@ def gerar_consultas_para_cena(
         ],
         "provider": "fallback",
         "fallback_reason": openrouter_error,
+        "openrouter_quota_exhausted": openrouter_quota_exhausted or not usar_openrouter,
     }
 
 
@@ -374,7 +614,7 @@ def agrupar_cenas_por_significado(
                     "X-OpenRouter-Title": "Faceless Studio - Semantic SRT Scenes",
                 },
                 json={
-                    "model": (model or os.getenv("OPENROUTER_MODEL") or "google/gemini-2.5-flash").strip(),
+                    "model": "openrouter/free",
                     "messages": [
                         {"role": "system", "content": "Agrupe cues por continuidade visual. Responda somente JSON válido."},
                         {"role": "user", "content": prompt},
@@ -389,10 +629,9 @@ def agrupar_cenas_por_significado(
             raw = (((payload.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
             if isinstance(raw, list):
                 raw = " ".join(str(part.get("text") or "") for part in raw if isinstance(part, dict))
-            first, last = str(raw).find("{"), str(raw).rfind("}")
-            if first < 0 or last <= first:
+            data = _extract_json_object(str(raw))
+            if data is None:
                 raise ValueError("OpenRouter não devolveu JSON de agrupamento válido.")
-            data = json.loads(str(raw)[first:last + 1])
             ends = data.get("scene_ends") or data.get("fim_cenas") or []
             if not isinstance(ends, list) or not ends:
                 raise ValueError("OpenRouter não devolveu limites de cenas.")
@@ -432,7 +671,7 @@ def agrupar_cenas_por_significado(
     scenes = [_scene(group, index + 1, language, extra) for index, group in enumerate(all_groups)]
     return scenes, False, {
         "provider": "openrouter",
-        "model": (model or os.getenv("OPENROUTER_MODEL") or "google/gemini-2.5-flash").strip(),
+        "model": "openrouter/free",
         "cues": len(cues),
         "scenes": len(scenes),
     }

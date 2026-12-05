@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import re
+import threading
 import time
 from typing import Any
 
@@ -20,6 +21,25 @@ except Exception:
 
 _CACHE_DIR = DATA_DIR / "provider_cache"
 _CACHE_TTL = 24 * 60 * 60
+
+# Credenciais recusadas não mudam de um segundo para o outro: após um 401/403
+# a fonte fica pausada por alguns minutos, evitando ~10 s perdidos por cena.
+_AUTH_LOCK = threading.Lock()
+_AUTH_FAIL_UNTIL = 0.0
+_AUTH_FAIL_MESSAGE = "Storyblocks recusou as credenciais. Confira API Key, Secret Key e permissões da API."
+_AUTH_PAUSE_SECONDS = 600.0
+_SB_REQUEST_LOCK = threading.Lock()
+
+
+def _auth_blocked() -> bool:
+    with _AUTH_LOCK:
+        return time.time() < _AUTH_FAIL_UNTIL
+
+
+def _mark_auth_failure() -> None:
+    global _AUTH_FAIL_UNTIL
+    with _AUTH_LOCK:
+        _AUTH_FAIL_UNTIL = time.time() + _AUTH_PAUSE_SECONDS
 
 
 def _cache_read(key: str) -> list[dict[str, Any]] | None:
@@ -158,12 +178,22 @@ def storyblocks_search(
         params["orientation"] = orientation
     params.update(_signed_params(resource, api_key, secret))
 
-    response = requests.get(endpoint, params=params, headers={
-        "User-Agent": "FacelessCloudStudio/0.5",
-        "Accept": "application/json",
-    }, timeout=30)
-    if response.status_code in (401, 403):
-        raise RuntimeError("Storyblocks recusou as credenciais. Confira API Key, Secret Key e permissões da API.")
+    if _auth_blocked():
+        raise RuntimeError(_AUTH_FAIL_MESSAGE)
+
+    response = None
+    # Serializa a tentativa: se outra cena já está testando as credenciais, as
+    # demais esperam e, em caso de recusa, saem imediatamente pelo circuit breaker.
+    with _SB_REQUEST_LOCK:
+        if _auth_blocked():
+            raise RuntimeError(_AUTH_FAIL_MESSAGE)
+        response = requests.get(endpoint, params=params, headers={
+            "User-Agent": "FacelessCloudStudio/0.5",
+            "Accept": "application/json",
+        }, timeout=30)
+        if response.status_code in (401, 403):
+            _mark_auth_failure()
+            raise RuntimeError(_AUTH_FAIL_MESSAGE)
     if not response.ok:
         detail = response.text[:240].replace("\n", " ")
         raise RuntimeError(f"Storyblocks API respondeu HTTP {response.status_code}: {detail}")
