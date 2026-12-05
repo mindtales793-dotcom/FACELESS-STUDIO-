@@ -57,6 +57,21 @@ Se o Chromium não iniciar, confirme que o navegador do Remotion foi instalado e
 3. O robô busca e pré-escolhe a mídia. Revise as cenas (trocar opção, buscar de novo, enviar arquivo seu, gerar com IA). Com **piloto automático** ele monta direto.
 4. Baixe o MP4 e, se quiser, o pacote do CapCut.
 
+## Diretor de IA: busca assertiva com mídia real (grátis)
+Vem ligado na aba **Mídia**. Ele:
+1. lê o **roteiro inteiro** (tema, época, lugar, personagens) antes de planejar as cenas;
+2. cria para cada cena três buscas em inglês, uma busca de arquivo histórico e a lista do que **deve** e **não deve** aparecer;
+3. pesquisa nos bancos e **olha as miniaturas** (nos vídeos do Pexels, 3 quadros), dando nota de 0 a 100;
+4. se nada atingir a nota mínima (padrão 70), tenta novas buscas;
+5. se ainda faltar, faz o que você escolheu: **deixar o prompt pronto** (padrão), **usar a melhor disponível** (nota 40 ou mais) ou **gerar imagem/vídeo no Flow**.
+
+**Como ativar:** crie uma chave grátis em https://aistudio.google.com/app/apikey e salve como `GEMINI_API_KEY` em **Chaves de API**. Opcionais gratuitos de reserva: `GROQ_API_KEY` e `OPENROUTER_API_KEY` (somente o roteador gratuito). Sem nenhuma chave, ele monta buscas e prompts simples por palavras-chave, **sem conferir as imagens**.
+Chaves grátis dos bancos (Pexels, Pixabay, Unsplash) aumentam muito o acervo.
+
+Nas cenas: copiar o prompt, **Gerar no Flow**, baixar todos os prompts (`cena_001 ...`) e **Enviar vários arquivos** nomeados `cena_001.jpg`, `cena_002.mp4` etc. O piloto automático só monta o vídeo quando nenhuma cena fica sem mídia.
+
+**Limites:** as cotas gratuitas mudam e podem acabar em vídeos longos; a nota é um julgamento de IA, então revise antes de publicar; fora do Pexels, o vídeo é avaliado pela miniatura. Variáveis de ajuste no `.env.example`.
+
 ## Fila de montagem e lote
 As montagens entram numa **fila global** e rodam uma por vez (`MAX_CONCURRENT_RENDERS`, padrão 1), para não travar o computador. Quem espera fica em "Montagem na fila" e pode ser cancelado. O piloto automático usa a mesma fila.
 - `POST /api/projects/render-batch` enfileira vários projetos de uma vez (sem corpo = todos os que estão prontos para montar; ou `{"ids": [...]}`) e devolve o que entrou e o que foi ignorado, com o motivo.
@@ -64,8 +79,17 @@ As montagens entram numa **fila global** e rodam uma por vez (`MAX_CONCURRENT_RE
 - Se o servidor cair ou for reiniciado no meio de uma busca ou montagem, ao subir de novo o projeto volta a "pronto" com suas escolhas mantidas (antes ficava preso em "montando").
 
 ## Google Flow e MCP: como funciona de verdade
-O Google Flow **não tem API pública**. Existem MCPs da comunidade que automatizam o site do Flow dentro de um Chrome logado; são frágeis e podem violar os termos do serviço, por isso não os embutimos.
-Aqui usamos os **mesmos modelos pela Gemini API** (`GEMINI_API_KEY`): Nano Banana (imagem) e Veo (vídeo, `FLOW_VIDEO_MODEL`). Consequências: o Veo é **cobrado por segundo** na sua chave, e os clipes **não aparecem no seu projeto do Flow**.
+O Google Flow **não tem API pública**. Há dois caminhos no app:
+
+**1. Flow Agent (usa a sua conta do Flow).** Ferramenta de terceiros ([kodelyx/flow-agent](https://github.com/kodelyx/flow-agent)) que roda no seu computador junto com uma extensão do Chrome.
+1. Rode `INSTALAR_FLOW_AGENT_WINDOWS.bat` (baixa uma versão fixa) e siga os passos da extensão que aparecem no final.
+2. Entre no Flow pelo Chrome e rode `iniciar_flow_agent.bat`.
+3. No app, abra a aba **Flow AI**, ative o Flow Agent (porta 8001) e teste a conexão.
+4. Para automatizar, na aba **Mídia** escolha "gerar no Flow" para quando não achar nada, e defina o máximo de gerações.
+
+**Atenção:** o Flow Agent usa a sessão da sua conta Google, inclui um executável já compilado, pode violar os termos do Flow, pode parar de funcionar quando o site mudar e **consome seus créditos**. Prefira uma conta separada.
+
+**2. Gemini API** (`GEMINI_API_KEY`): Nano Banana (imagem) e Veo (vídeo, `FLOW_VIDEO_MODEL`). A **geração é paga** (a cota grátis do Diretor de IA não inclui imagem nem vídeo) e os clipes não aparecem no seu projeto do Flow. O automático só usa esse caminho se você definir `FLOW_AUTO_ALLOW_PAID_API=1`.
 
 `mcp_server.py` expõe como MCP: `flow_status`, `flow_generate_image`, `flow_generate_video`, `list_studio_projects`, `studio_project_status`. Exemplo (Claude Desktop / Claude Code):
 ```json
@@ -79,6 +103,8 @@ Baixe o zip → extraia → feche o CapCut → rode `INSTALAR_NO_CAPCUT.bat` (pr
 
 ## Busca visual inteligente e distribuição de mídia
 
+> Os dois primeiros itens abaixo valem para a busca antiga (Diretor de IA desligado).
+
 - **OpenRouter (OPENROUTER_API_KEY)**: interpreta cada bloco da narração junto de uma amostra do contexto geral do roteiro e retorna consultas visuais, uma descrição da cena, o tipo de mídia recomendado e uma nota de movimento de 0 a 100.
 - **Fallback em cascata**: se OpenRouter não estiver configurado ou falhar, tenta Gemini (GEMINI_API_KEY); sem os dois, usa a busca tradicional por palavras-chave. O modelo pode ser definido em OPENROUTER_MODEL ou no campo de modelo da aba Mídia. A lista de modelos pode ser carregada no próprio painel.
 - **Distribuição imagem/vídeo**: o controle de 0% a 100% define a quantidade-alvo de cenas em vídeo. A IA prioriza vídeo nas cenas com maior necessidade de movimento. Quando uma das fontes selecionadas não oferece o tipo desejado, a cena usa uma alternativa disponível e fica marcada como fallback.
@@ -87,24 +113,6 @@ Baixe o zip → extraia → feche o CapCut → rode `INSTALAR_NO_CAPCUT.bat` (pr
 - **Storyblocks**: a aba Biblioteca de Mídia pesquisa e mostra prévias. A autenticação usa STORYBLOCKS_API_KEY e STORYBLOCKS_API_SECRET com assinatura HMAC no servidor. As prévias não são arquivos licenciados para o render: abra a página do ativo e faça o download conforme sua licença/conta. Não coloque credenciais no navegador nem no Git.
 
 A API de chat do OpenRouter usa o formato compatível com Chat Completions e seu catálogo de modelos é consultado em /api/v1/models. Consulte a [documentação oficial de autenticação](https://openrouter.ai/docs/api_reference/authentication), [Chat Completions](https://openrouter.ai/docs/api/api-reference/chat/send-chat-completion-request) e [catálogo de modelos](https://openrouter.ai/docs/api/api-reference/models/get-models).
-
-## Licenças e limites
-Cada mídia mostra autor, origem e licença (há lista de créditos no projeto pronto). Confira antes de monetizar. Pixabay (cache 24 h), Unsplash (rastreio de download) e Coverr (crédito) têm regras próprias, já respeitadas. Fontes: Poppins, Anton, Bebas Neue, Archivo Black, DM Serif Display, Cinzel, EB Garamond (OFL, em `static/fonts`).
-Render em 1080p é pesado em servidores com pouca CPU; valide em 720p.
-
-## Google Flow e MCP: como funciona de verdade
-O Google Flow **não tem API pública**. Existem MCPs da comunidade que automatizam o site do Flow dentro de um Chrome logado; são frágeis e podem violar os termos do serviço, por isso não os embutimos.
-Aqui usamos os **mesmos modelos pela Gemini API** (`GEMINI_API_KEY`): Nano Banana (imagem) e Veo (vídeo, `FLOW_VIDEO_MODEL`). Consequências: o Veo é **cobrado por segundo** na sua chave, e os clipes **não aparecem no seu projeto do Flow**.
-
-`mcp_server.py` expõe como MCP: `flow_status`, `flow_generate_image`, `flow_generate_video`, `list_studio_projects`, `studio_project_status`. Exemplo (Claude Desktop / Claude Code):
-```json
-{"mcpServers": {"faceless-studio": {"command": "python", "args": ["/caminho/mcp_server.py"],
-  "env": {"GEMINI_API_KEY": "...", "DATA_DIR": "/caminho/data"}}}}
-```
-
-## Importar no CapCut
-Baixe o zip → extraia → feche o CapCut → rode `INSTALAR_NO_CAPCUT.bat` (precisa de Python no Windows) → abra o CapCut. O instalador faz backup do `root_meta_info.json`.
-**Limites:** feito para o CapCut desktop 8.x e **não foi testado no CapCut real** (o formato muda entre versões). Cor do template, vinheta, transições, ducking e os destaques na tela (cartões, etiquetas) ficam só no MP4. Se não abrir, use `legendas.srt` e a pasta Resources manualmente.
 
 ## Licenças e limites
 Cada mídia mostra autor, origem e licença (há lista de créditos no projeto pronto). Confira antes de monetizar. Pixabay (cache 24 h), Unsplash (rastreio de download) e Coverr (crédito) têm regras próprias, já respeitadas. Fontes: Poppins, Anton, Bebas Neue, Archivo Black, DM Serif Display, Cinzel, EB Garamond (OFL, em `static/fonts`).

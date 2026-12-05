@@ -19,13 +19,15 @@ from typing import Any
 
 import requests
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
+import ai_director
+import ai_providers
 import doctor
 import flow
 import free_models
@@ -34,6 +36,7 @@ import ia_scenes
 import job_queue
 import keys_mgr
 import media_fetcher
+import media_pipeline
 import media_providers
 import media_relevance
 import motion_render
@@ -115,6 +118,13 @@ def normalize_settings(raw: dict[str, Any] | None, base: dict[str, Any] | None =
     out["stock_only"] = bool(raw.get("stock_only", cur.get("stock_only", True)))
     # stock_only desativa geração artificial; fontes reais do YouTube continuam disponíveis
     # como prévias e só podem ser importadas após extração semântica e confirmação de direitos.
+    # Diretor de IA: lê o roteiro, confere as prévias e decide o que fazer quando não acha.
+    out["ai_director"] = bool(raw.get("ai_director", cur.get("ai_director", True)))
+    out["ai_min_score"] = int(_num(raw.get("ai_min_score", cur.get("ai_min_score", 70)), 50, 95, 70))
+    out["missing_action"] = raw.get("missing_action", cur.get("missing_action", "prompt"))
+    if out["missing_action"] not in media_pipeline.MISSING_ACTIONS:
+        out["missing_action"] = "prompt"
+    out["max_generations"] = int(_num(raw.get("max_generations", cur.get("max_generations", 10)), 0, 200, 10))
     out["per_source"] = int(_num(raw.get("per_source", cur.get("per_source", 3)), 1, 8, 3))
     # Limite global de consultas aos bancos por cena (cada fonte x consulta conta como uma).
     out["max_search_requests"] = int(_num(raw.get("max_search_requests", cur.get("max_search_requests", 12)), 1, 24, 12))
@@ -212,6 +222,31 @@ def _verify_scene_options(
     return options, report
 
 
+def _search_with_director(pid: str, T: Tracker, settings: dict[str, Any], only_ids: set[str] | None = None) -> None:
+    """Busca assistida por IA; no fim monta sozinho (piloto automático) ou entrega para revisão."""
+    totals = media_pipeline.run(pid, T, only_ids)
+
+    def pick(s: dict[str, Any]) -> None:
+        chosen = [sc for sc in s["scenes"] if only_ids is None or sc["id"] in only_ids]
+        auto_pick(chosen, settings["media_pref"], settings["ratio"], settings.get("video_percent", 50))
+        s["scenes_rev"] = int(s.get("scenes_rev", 0)) + 1
+    patch_state(pid, pick)
+    gaps = sum(1 for sc in read_state(pid)["scenes"] if not media_pipeline.has_media(sc))
+    T.update(stage="search", status="done", progress=100,
+             detail=f"{totals['approved']} aprovadas pela IA · {totals['generated']} geradas · {gaps} faltando",
+             log="Busca concluída.", level="warn" if gaps else "info")
+    if settings["autopilot"] and not gaps:
+        T.update(stage="review", status="done", detail="Escolha automática (piloto automático)", log="Piloto automático: todas as cenas têm mídia; enviando para a montagem.")
+        ACTIVE_JOBS.discard(pid)
+        _mark_queued_render(pid)
+        enqueue_render(pid)
+        return
+    message = (f"{gaps} cenas sem mídia aprovada. Use o prompt de cada cena (ou Baixar prompts / Gerar faltantes), envie arquivos, ou monte assim mesmo."
+               if gaps else "Cenas prontas. Revise e inicie a montagem.")
+    T.update(stage="review", status="waiting", detail=message[:200], overall=100, message=message, log=message, level="warn" if gaps else "info")
+    patch_state(pid, lambda s: s.update({"status": "ready"}))
+
+
 def analyze_project(pid: str) -> None:
     """Busca opções de mídia para cada cena. No piloto automático, escolhe e já renderiza."""
     if pid in ACTIVE_JOBS:
@@ -230,6 +265,9 @@ def analyze_project(pid: str) -> None:
         patch_state(pid, lambda s: s.update({"status": "searching", "error": None, "cancel_requested": False, "progress": 0, "message": "Buscando mídia nos bancos selecionados..."}))
         T.update(stage="search", status="running", detail=f"0 de {len(scenes)} blocos SRT", progress=0,
                  log=f"Buscando em {len(settings['sources'])} fontes para {len(scenes)} cenas.")
+        if settings.get("ai_director", True):
+            _search_with_director(pid, T, settings)
+            return
         orientation = providers.orientation_for(settings["ratio"])
         counts: dict[str, int] = {}
         warnings: list[str] = []
@@ -476,6 +514,9 @@ def analyze_empty_scenes(pid: str, empty_ids: set[str]) -> None:
         total = len(scenes)
         T.update(stage="search", status="running", detail=f"0 de {total} cenas sem mídia", progress=0,
                  log=f"Buscando apenas as {total} cenas que ficaram sem mídia.")
+        if settings.get("ai_director", True):
+            _search_with_director(pid, T, {**settings, "autopilot": False}, set(empty_ids))
+            return
         orientation = providers.orientation_for(settings["ratio"])
         counts: dict[str, int] = {}
         total_found = 0
@@ -2159,6 +2200,7 @@ def catalog():
         "cta_texts": {k: {"main": v[0], "sub": v[1]} for k, v in styles.CTA_TEXTS.items()},
         "stages": [{"key": k, "label": label} for k, label in __import__("store").STAGES],
         "flow": {"ready": flow.is_ready(), "image_model": flow.IMAGE_MODEL, "video_model": flow.VIDEO_MODEL},
+        "ai": ai_providers.status(),
         "groq": {
             "ready": groq_transcribe.has_key(), "models": groq_transcribe.MODELS,
             "languages": groq_transcribe.LANGUAGES, "guidance": groq_transcribe.guidance(),
@@ -3412,6 +3454,8 @@ def research_scene(project_id: str, scene_id: str, body: SceneSearchBody):
     sources = [s for s in (body.sources or settings["sources"]) if s in providers.SOURCE_IDS]
     if not sources:
         raise HTTPException(status_code=400, detail="Selecione pelo menos uma fonte.")
+    if settings.get("ai_director", True):
+        return _research_scene_with_director(project_id, state, scene, query, sources)
     search_usage: dict[str, Any] = {}
     options, messages = providers.search_scene_assets(
         query, sources, {}, per=settings["per_source"],
@@ -3435,6 +3479,115 @@ def research_scene(project_id: str, scene_id: str, body: SceneSearchBody):
         s["scenes_rev"] = int(s.get("scenes_rev", 0)) + 1
     result = _find_scene(patch_state(project_id, fn), scene_id)
     return {"scene": result, "messages": messages}
+
+
+def _research_scene_with_director(project_id: str, state: dict[str, Any], scene: dict[str, Any], query: str, sources: list[str]) -> dict[str, Any]:
+    settings = {**state["settings"], "sources": sources}
+    plan = dict(scene.get("ai_plan") or ai_director.local_plan(scene.get("text", ""), settings.get("search_lang", "auto")))
+    if query != scene.get("query"):  # o usuário digitou outra busca: ela manda
+        plan.update({"consultas": [query], "consulta_arquivo": "", "descricao": f"{query}. {plan.get('descricao', '')}"[:300], "obrigatorio": []})
+    used = {(str(o.get("provider")), str(o.get("id"))) for s in state["scenes"] if s["id"] != scene["id"]
+            for i, o in enumerate(s.get("options") or []) if i == s.get("selected", 0)}
+    result = media_pipeline.curate([{**scene, "ai_plan": plan}], settings, state.get("ai_bible") or {}, project_id, {}, used)[0]
+    messages = result.pop("messages")
+
+    def fn(s: dict[str, Any]) -> None:
+        sc = _find_scene(s, scene["id"])
+        sc.update({k: v for k, v in result.items() if k != "id"})
+        sc.update({"query": query, "ai_plan": plan})
+        sc.setdefault("prompt_image", plan.get("prompt_imagem", ""))
+        sc.setdefault("prompt_video", plan.get("prompt_video", ""))
+        s["scenes_rev"] = int(s.get("scenes_rev", 0)) + 1
+    return {"scene": _find_scene(patch_state(project_id, fn), scene["id"]), "messages": messages}
+
+
+@app.get("/api/ai/status")
+def ai_status_route():
+    engine_ok, engine = media_pipeline.auto_engine()
+    return {**ai_providers.status(), "auto_generation": {"ready": engine_ok, "detail": engine}}
+
+
+@app.get("/api/projects/{project_id}/prompts.txt")
+def project_prompts(project_id: str, kind: str = "image", all: bool = False, numbered: bool = False):
+    """Um prompt por linha (por padrão só das cenas sem mídia), pronto para colar no Flow."""
+    state = read_state(project_id)
+    field = "prompt_video" if kind == "video" else "prompt_image"
+    lines = []
+    for index, scene in enumerate(state.get("scenes", []), 1):
+        if not all and media_pipeline.has_media(scene):
+            continue
+        prompt = scene.get(field)
+        if not prompt:
+            plan = ai_director.local_plan(scene.get("text", ""), state["settings"].get("search_lang", "auto"))
+            prompt = plan["prompt_video" if kind == "video" else "prompt_imagem"]
+        prompt = " ".join(str(prompt).split())
+        lines.append(f"cena_{index:03d} | {prompt}" if numbered else prompt)
+    name = f"prompts_{'video' if kind == 'video' else 'imagem'}.txt"
+    return PlainTextResponse("\n".join(lines) + ("\n" if lines else ""),
+                             headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+class GenerateMissingBody(BaseModel):
+    kind: str = "image"
+
+
+def _generate_missing_task(pid: str, kind: str) -> None:
+    T = Tracker(pid)
+    try:
+        settings = read_state(pid)["settings"]
+        result = media_pipeline.generate_missing(pid, kind, T, int(settings.get("max_generations", 10)))
+        message = f"{result['generated']} cenas geradas; {result['remaining']} ainda sem mídia."
+        T.update(stage="search", status="done", detail=message, log=message)
+        patch_state(pid, lambda s: s.update({"status": "ready", "message": message}))
+    except Cancelled:
+        patch_state(pid, lambda s: s.update({"status": "ready", "message": "Geração cancelada.", "cancel_requested": False}))
+    except Exception as exc:
+        message = f"Geração interrompida: {str(exc)[:200]}"
+        patch_state(pid, lambda s: s.update({"status": "ready", "message": message}))
+        T.log(message, "error", stage="search")
+    finally:
+        ACTIVE_JOBS.discard(pid)
+
+
+@app.post("/api/projects/{project_id}/generate-missing")
+def generate_missing_route(project_id: str, body: GenerateMissingBody, background_tasks: BackgroundTasks):
+    state = read_state(project_id)
+    if project_id in ACTIVE_JOBS or state.get("status") in ("searching", "rendering", "queued_render"):
+        raise HTTPException(status_code=409, detail="O robô já está trabalhando neste projeto.")
+    if all(media_pipeline.has_media(s) for s in state.get("scenes", [])):
+        raise HTTPException(status_code=400, detail="Todas as cenas já têm mídia.")
+    ok, reason = media_pipeline.auto_engine()
+    if not ok:
+        raise HTTPException(status_code=400, detail=reason)
+    if int(state["settings"].get("max_generations", 10)) <= 0:
+        raise HTTPException(status_code=400, detail="O limite de gerações por execução está em zero (aba Mídia).")
+    ACTIVE_JOBS.add(project_id)
+    patch_state(project_id, lambda s: s.update({"status": "searching", "message": "Gerando a mídia que faltou...", "cancel_requested": False}))
+    background_tasks.add_task(_generate_missing_task, project_id, "video" if body.kind == "video" else "image")
+    return {"ok": True, "engine": reason}
+
+
+@app.post("/api/projects/{project_id}/bulk-upload")
+async def bulk_upload_media(project_id: str, files: list[UploadFile] = File(...)):
+    """Vários arquivos de uma vez: o número no nome (cena_007.mp4, 7.png) indica a cena."""
+    state = read_state(project_id)
+    if state.get("status") in ("searching", "rendering", "queued_render"):
+        raise HTTPException(status_code=409, detail="Aguarde o robô terminar a etapa atual.")
+    scenes = state.get("scenes", [])
+    added, skipped = [], []
+    for file in files:
+        stem = Path(file.filename or "").stem
+        match = re.search(r"(?:cena|scene)[ _-]*(\d+)", stem, re.I) or re.match(r"\s*(\d+)(?!\d)", stem)
+        number = int(match.group(1)) if match else 0
+        if not 1 <= number <= len(scenes):
+            skipped.append({"file": file.filename, "reason": "O nome não indica uma cena válida (use cena_001, cena_002...)."})
+            continue
+        try:
+            await upload_scene_media(project_id, scenes[number - 1]["id"], file)
+            added.append({"file": file.filename, "scene": number})
+        except HTTPException as exc:
+            skipped.append({"file": file.filename, "reason": str(exc.detail)})
+    return {"added": added, "skipped": skipped}
 
 
 @app.post("/api/projects/{project_id}/scenes/{scene_id}/upload")
@@ -3601,7 +3754,7 @@ def research_empty(project_id: str, background_tasks: BackgroundTasks):
     if project_id in ACTIVE_JOBS or state.get("status") in ("searching", "rendering", "queued_render"):
         raise HTTPException(status_code=409, detail="O robô já está trabalhando neste projeto.")
     # Marca apenas as cenas vazias como 'pending' para a busca
-    empty_ids = {s["id"] for s in state.get("scenes", []) if not s.get("options")}
+    empty_ids = {s["id"] for s in state.get("scenes", []) if not media_pipeline.has_media(s)}
     if not empty_ids:
         raise HTTPException(status_code=400, detail="Todas as cenas já têm mídia. Use 'Buscar tudo de novo' para refazer a busca completa.")
     patch_state(project_id, lambda s: s.update({"status": "searching", "message": f"Buscando mídia apenas nas {len(empty_ids)} cenas sem resultado..."}))
@@ -3643,6 +3796,8 @@ def robust_auto_media_task(pid: str) -> None:
 
         # Executa a busca completa (analyze_project já faz auto_pick + enfileira render por causa do autopilot)
         analyze_project(pid)
+        if read_state(pid)["settings"].get("ai_director", True):
+            return  # o Diretor de IA já refaz buscas, trata o que faltar e enfileira a montagem
 
         # ------------------------------------------------------------------ Fase 2: recuperar cenas vazias com query variants
         state2 = read_state(pid)

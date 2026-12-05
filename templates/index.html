@@ -17,6 +17,7 @@
       <nav class="nav">
         <button class="nav-item on" data-view="create"><i data-ic="spark"></i><span>Novo vídeo</span></button>
         <button class="nav-item" data-view="projects"><i data-ic="film"></i><span>Projetos</span><b class="nav-count" id="projectCount">0</b></button>
+        <button class="nav-item" data-view="flow"><i data-ic="spark"></i><span>Flow AI</span></button>
         <button class="nav-item" data-view="groq"><i data-ic="mic"></i><span>Transcrição Groq</span></button>
         <button class="nav-item" data-view="skills-video"><i data-ic="film"></i><span>Estilos de Vídeo (Skills)</span></button>
         <button class="nav-item" data-view="media-library"><i data-ic="image"></i><span>Biblioteca de Mídia</span></button>
@@ -88,7 +89,7 @@
 
         <div class="section-head" id="sceneHead" hidden>
           <div><h2>Cenas</h2><p id="sceneHint">Escolha a mídia de cada cena. Você pode buscar de novo, enviar um arquivo seu ou gerar com IA.</p></div>
-          <div class="scene-tools"><button class="btn ghost small" id="autoPickBtn"><i data-ic="spark"></i> Escolha automática</button><button class="btn ghost small" id="researchAllBtn"><i data-ic="search"></i> Buscar tudo de novo</button><button class="btn ghost small" id="researchEmptyBtn"><i data-ic="search"></i> Buscar apenas as que faltam</button></div>
+          <div class="scene-tools"><button class="btn ghost small" id="autoPickBtn"><i data-ic="spark"></i> Escolha automática</button><button class="btn ghost small" id="researchAllBtn"><i data-ic="search"></i> Buscar tudo de novo</button><button class="btn ghost small" id="researchEmptyBtn"><i data-ic="search"></i> Buscar apenas as que faltam</button><button class="btn ghost small" data-prompts="image">Baixar prompts de imagem</button><button class="btn ghost small" data-prompts="video">Baixar prompts de vídeo</button><button class="btn ghost small" data-genmissing="image"><i data-ic="spark"></i> Gerar imagens faltantes</button><button class="btn ghost small" data-genmissing="video"><i data-ic="spark"></i> Gerar vídeos faltantes</button><label class="btn ghost small upl" title="Nomeie os arquivos como cena_001, cena_002..."><i data-ic="upload"></i> Enviar vários arquivos<input type="file" id="bulkUpload" multiple accept=".jpg,.jpeg,.png,.webp,.mp4,.mov,.webm,.m4v"></label></div>
         </div>
         <div class="scene-grid" id="sceneGrid"></div>
 
@@ -333,7 +334,7 @@ Ancient biblical desert temple caravan under a star-filled night sky"></textarea
               <span class="tiny" id="flowAgentStatusMsg">Não testado ainda</span>
             </div>
             <div id="flowAgentStatusDetail" style="margin-top:8px;padding:10px;border:1px solid var(--line2);border-radius:8px;background:rgba(10,18,34,.4);font-size:12px;color:var(--muted);display:none"></div>
-            <div class="note warn" style="margin-top:10px"><b>Como configurar:</b> 1) Baixe o <a href="https://github.com/kodelyx/flow-agent" target="_blank" rel="noopener">flow-agent</a>. 2) Instale a extensão do Chrome da pasta <code>flow-extension/</code>. 3) Na pasta do flow-agent, rode <code>python main.py server</code>. 4) Em outro terminal, rode <code>bin\flow.exe bridge</code>. 5) Abra o Google Flow no Chrome e faça login. 6) Cole a URL aqui (ex: <code>http://localhost:8001</code>), ative e clique em Testar conexão.</div>
+            <div class="note warn" style="margin-top:10px"><b>Como configurar (Windows):</b> 1) Dê dois cliques em <code>INSTALAR_FLOW_AGENT_WINDOWS.bat</code> (uma vez). 2) Em <code>chrome://extensions</code>, ligue o Modo do desenvolvedor e carregue a pasta <code>flow-agent-main\flow-extension</code>. 3) Abra o Google Flow no Chrome e faça login. 4) Rode <code>iniciar_flow_agent.bat</code> e deixe as duas janelas abertas. 5) Aqui, ative o Flow Agent e clique em Testar conexão. É um projeto de terceiros que usa a sua sessão do Google: pode parar de funcionar e pode contrariar os termos do Flow; prefira uma conta separada.</div>
           </div>
         </div>
 

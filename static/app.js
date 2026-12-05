@@ -114,7 +114,7 @@ function defaultCfg() {
   const t = S.catalog.templates[0];
   return {
     ratio: t.ratio, quality: '720p', sources, media_pref: 'mixed', video_percent: 50, max_video_seconds: 10,
-    openrouter_model: 'google/gemini-2.5-flash', openrouter_vision_model: 'google/gemini-2.5-flash', semantic_scene_grouping: true, stock_only: true, per_source: 3, max_search_requests: 12, pacing: t.pacing, search_lang: 'auto', query_extra: '',
+    semantic_scene_grouping: true, stock_only: true, ai_director: true, ai_min_score: 70, missing_action: 'prompt', max_generations: 10, per_source: 3, max_search_requests: 12, pacing: t.pacing, search_lang: 'auto', query_extra: '',
     template: t.id, style: {}, autopilot: false, auto_capcut: false,
     audio: { music_id: null, music_volume: t.audio.music_volume, narration_volume: 1, ducking: true, duck_level: 'medium', fade_in: 2, fade_out: 3, loop: true, normalize: false },
   };
@@ -293,16 +293,19 @@ const PANES = {
         <label class="field"><span>Idioma da busca</span><select data-bind="search_lang"><option value="auto" ${cfg.search_lang === 'auto' ? 'selected' : ''}>Automático (detecta pelo texto)</option><option value="pt" ${cfg.search_lang === 'pt' ? 'selected' : ''}>Português</option><option value="en" ${cfg.search_lang === 'en' ? 'selected' : ''}>Inglês</option></select><small>Os bancos retornam mais resultados em inglês.</small></label>
         <label class="field"><span>Palavras extras em toda busca</span><input type="text" data-bind="query_extra" maxlength="60" placeholder="ex.: cinematic, vintage, 4k" value="${esc(cfg.query_extra)}"><small>Entram no final de cada pesquisa para dar um tom ao vídeo.</small></label>
       </div>
-      <div class="field" style="margin-top:16px">
-        <span>Modelo OpenRouter para interpretar o roteiro</span>
-        <div class="row"><input id="openrouterModelInput" list="openrouterModelList" type="text" data-bind="openrouter_model" maxlength="120" value="${esc(cfg.openrouter_model || 'google/gemini-2.5-flash')}" placeholder="Ex.: google/gemini-2.5-flash" style="flex:1"><button type="button" class="btn ghost small" id="loadOpenRouterModelsBtn">Carregar modelos</button></div>
-        <datalist id="openrouterModelList"></datalist>
-        <small>A chave OPENROUTER_API_KEY é cadastrada em Chaves de API. O modelo interpreta a fala e cria buscas específicas; se falhar, o app registra um aviso e usa fallback.</small>
-        <label class="field" style="margin-top:12px"><span>Modelo OpenRouter para conferir imagens (visão)</span><input type="text" data-bind="openrouter_vision_model" maxlength="120" value="${esc(cfg.openrouter_vision_model || 'google/gemini-2.5-flash')}" placeholder="google/gemini-2.5-flash"><small>Escolha um modelo multimodal que aceite imagens para comparar as miniaturas com a narração.</small></label>
-      </div>
       ${editing ? '<div class="note info" style="margin-top:14px">As fontes valem para <b>Buscar tudo de novo</b>. O ritmo das cenas só pode ser escolhido ao criar o projeto.</div>' : `
       <div class="field" style="margin-top:18px"><span>Ritmo das cenas</span><div class="choices">${Object.entries(c.pacing).map(([k, l]) => `<button type="button" class="choice ${cfg.pacing === k ? 'on' : ''}" data-set="pacing" data-val="${k}"><b>${l}</b><small>${pacingDesc[k] || ''}</small></button>`).join('')}</div></div>`}
     </div>
+    <div class="card">
+      <div class="card-title"><div><h3>${ic('spark')} Diretor de IA (busca assertiva)</h3><p>Lê o roteiro inteiro, cria buscas por cena, olha as fotos e os quadros dos vídeos e reprova o que não combina com a fala.</p></div>${c.ai?.ready ? `<span class="pill ok">● IA gratuita ativa: ${esc(c.ai.providers.join(' + '))}</span>` : '<span class="pill key">falta GEMINI_API_KEY</span>'}</div>
+      ${c.ai?.ready ? '' : '<div class="note info">Crie uma chave gratuita em <a href="https://aistudio.google.com/app/apikey" target="_blank" rel="noopener">Google AI Studio</a> e cole em <b>Chaves de API</b>. Sem ela, a busca usa só palavras-chave, sem conferir as imagens.</div>'}
+      <div class="grid2" style="margin-top:12px">
+        <div>${toggle(ctx, 'ai_director', 'Usar o Diretor de IA', 'Desligue para voltar à busca antiga.')}</div>
+        ${slider(ctx, 'ai_min_score', 'Nota mínima para aprovar uma mídia', 50, 95, 5, 'int', '70 é equilibrado. Acima de 80 fica muito rigoroso e sobram mais cenas para gerar.')}
+        <label class="field"><span>Quando não achar nada que combine</span><select data-bind="missing_action">${[['prompt', 'Deixar o prompt pronto (grátis)'], ['best', 'Usar a melhor disponível (nota 40+)'], ['flow_image', 'Gerar imagem no Flow automaticamente'], ['flow_video', 'Gerar vídeo no Flow automaticamente']].map(([v, l]) => `<option value="${v}" ${(cfg.missing_action || 'prompt') === v ? 'selected' : ''}>${l}</option>`).join('')}</select><small>A geração automática usa o Flow Agent (aba Flow AI) e consome créditos da sua conta Flow.</small></label>
+        ${slider(ctx, 'max_generations', 'Máximo de gerações no Flow por execução', 0, 100, 1, 'int', 'Trava para não gastar todos os créditos de uma vez.')}
+      </div>
+    </div>`;
 
   },
 
@@ -1116,7 +1119,7 @@ $('#projectList').addEventListener('click', async e => {
   const open = e.target.closest('[data-open]'); if (open) openProject(open.dataset.open);
 });
 
-const VIEW_ID = { create: 'viewCreate', projects: 'viewProjects', project: 'viewProject', groq: 'viewGroq', keys: 'viewKeys', 'skills-video': 'viewSkillsVideo', 'media-library': 'viewMediaLibrary' };
+const VIEW_ID = { create: 'viewCreate', projects: 'viewProjects', project: 'viewProject', flow: 'viewFlow', groq: 'viewGroq', keys: 'viewKeys', 'skills-video': 'viewSkillsVideo', 'media-library': 'viewMediaLibrary' };
 function showView(name) {
   Object.keys(VIEW_ID).forEach(v => {
     const el = $('#' + VIEW_ID[v]);
@@ -1126,6 +1129,7 @@ function showView(name) {
   window.scrollTo(0, 0);
   if (name !== 'project') { stopPoll(); S.projectId = null; history.replaceState(null, '', location.pathname); }
   if (name === 'keys') loadKeysView();
+  if (name === 'flow') { loadFlowView(); startFlowPoll(); loadFlowAgentConfig().catch(() => {}); } else { stopFlowPoll(); }
   if (name === 'groq') loadGroqView();
   if (name === 'skills-video') loadSkillsVideoView();
   if (name === 'media-library') checkStoryblocksConnection();
@@ -1929,6 +1933,20 @@ $('#viewProject').addEventListener('click', async e => {
   } catch (err) { toast(err.message); }
 });
 $('#cancelJob').onclick = async () => { try { await api(`/api/projects/${S.projectId}/cancel`, { method: 'POST' }); toast('Cancelando…'); } catch (e) { toast(e.message); } };
+$$('[data-prompts]').forEach(b => { b.onclick = () => { if (S.projectId) location.href = `/api/projects/${S.projectId}/prompts.txt?kind=${b.dataset.prompts}`; }; });
+$$('[data-genmissing]').forEach(b => { b.onclick = async () => {
+  const kind = b.dataset.genmissing;
+  if (!S.projectId || !confirm(`Gerar ${kind === 'video' ? 'vídeos' : 'imagens'} no Flow para as cenas sem mídia? Isso consome créditos.`)) return;
+  try { await jpost(`/api/projects/${S.projectId}/generate-missing`, { kind }); startPoll(); toast('Geração iniciada.'); } catch (e) { toast(e.message); }
+}; });
+$('#bulkUpload').onchange = async e => {
+  const input = e.target; if (!input.files.length || !S.projectId) return;
+  const fd = new FormData(); [...input.files].forEach(f => fd.append('files', f)); toast('Enviando arquivos…');
+  try {
+    const r = await api(`/api/projects/${S.projectId}/bulk-upload`, { method: 'POST', body: fd, timeoutMs: 900000 });
+    await refetch(); toast(`${r.added.length} arquivos colocados nas cenas.${r.skipped.length ? ` ${r.skipped.length} ignorados: ${r.skipped[0].reason}` : ''}`);
+  } catch (err) { toast(err.message); } finally { input.value = ''; }
+};
 $('#autoPickBtn').onclick = async () => { try { await api(`/api/projects/${S.projectId}/auto-pick`, { method: 'POST' }); await refetch(); toast('Escolha automática aplicada.'); } catch (e) { toast(e.message); } };
 $('#researchAllBtn').onclick = async () => { if (!confirm('Buscar a mídia de todas as cenas de novo? Suas escolhas atuais serão trocadas (arquivos enviados por você ficam).')) return; try { await api(`/api/projects/${S.projectId}/research`, { method: 'POST' }); startPoll(); } catch (e) { toast(e.message); } };
   document.getElementById('researchEmptyBtn')?.addEventListener('click', async () => {
@@ -1959,12 +1977,16 @@ function sceneHtml(s, i, p) {
   const gen = s.gen || {}, flowOk = !stockOnly && S.catalog.flow.ready;
   const img = o && o.thumbnail ? `<img loading="lazy" referrerpolicy="no-referrer" alt="" src="${esc(o.thumbnail)}" onerror="this.style.display='none'">` : ic('image');
   const strip = opts.map((x, k) => x.preview_only && String(x.provider || '').startsWith('YouTube')
-    ? \`<button type="button" class="opt" data-match-youtube data-yturl="\${esc(x.download_url || x.source_url || '')}" title="Analisar vídeo e localizar o trecho que combina com esta fala"><img loading="lazy" referrerpolicy="no-referrer" alt="" src="\${esc(x.thumbnail || '')}" onerror="this.style.opacity=0"><i>ANALISAR</i></button>\`
-    : \`<button type="button" class="opt \${k === sel ? 'on' : ''}" data-pick="\${k}" title="\${esc(\`\${x.provider} · \${x.photographer || ''}\${x.media_match_score != null ? ' · IA ' + x.media_match_score + '%' : ''}\`)}"><img loading="lazy" referrerpolicy="no-referrer" alt="" src="\${esc(x.thumbnail || '')}" onerror="this.style.opacity=0"><i>\${x.media_type === 'video' ? '▶' : 'FOTO'}</i></button>\`).join('');
+    ? `<button type="button" class="opt" data-match-youtube data-yturl="${esc(x.download_url || x.source_url || '')}" title="Analisar vídeo e localizar o trecho que combina com esta fala"><img loading="lazy" referrerpolicy="no-referrer" alt="" src="${esc(x.thumbnail || '')}" onerror="this.style.opacity=0"><i>ANALISAR</i></button>`
+    : `<button type="button" class="opt ${k === sel ? 'on' : ''} ${x.media_match_status === 'rejected' ? 'rej' : ''}" data-pick="${k}" title="${esc(`${x.provider} · ${x.photographer || ''}${x.media_match_score != null ? ' · IA ' + x.media_match_score + '%' : ''}`)}"><img loading="lazy" referrerpolicy="no-referrer" alt="" src="${esc(x.thumbnail || '')}" onerror="this.style.opacity=0"><i>${x.media_type === 'video' ? '▶' : 'FOTO'}${x.media_match_score != null ? ' ' + x.media_match_score + '%' : ''}</i></button>`).join('');
   const line = o ? `<div class="src-line"><span>${esc(o.provider)}</span>${o.photographer ? `<span>· ${esc(o.photographer)}</span>` : ''}${o.license ? `<span>· ${esc(o.license)}</span>` : ''}${o.source_url ? `<a href="${esc(o.source_url)}" target="_blank" rel="noopener">origem ${ic('link')}</a>` : ''}</div>` : '';
   const matchInfo = o && o.media_match_score != null ? `<small class="hint"><b>Compatibilidade visual da IA: ${Math.round(Number(o.media_match_score))}%</b>${o.media_match_reason ? ` · ${esc(o.media_match_reason)}` : ''}</small>` : '';
   const verificationInfo = o && !o.relevance_verified && s.media_verification?.status === 'unavailable' ? `<small class="hint">Prévia ainda não validada pela IA: ${esc(s.media_verification.message || 'verifique se a imagem corresponde à fala antes de montar.')}</small>` : '';
   const rejectedInfo = !opts.length && Number(s.rejected_media_count || 0) > 0 ? ` A IA conferiu as prévias e descartou ${Number(s.rejected_media_count)} resultado(s) que não correspondiam à fala.` : '';
+  const gap = s.status === 'needs_prompt' || (!opts.length && s.status === 'empty');
+  const promptRow = (kind, text) => text ? `<div class="prompt-row"><b>${kind === 'video' ? 'Vídeo' : 'Imagem'}</b><p>${esc(text)}</p><div class="row"><button type="button" class="btn ghost small" data-act2="copy-prompt" data-kind="${kind}">Copiar</button>${S.catalog.flow.ready ? `<button type="button" class="btn ghost small" data-act2="gen-prompt" data-kind="${kind}">${ic('spark')} Gerar no Flow</button>` : ''}</div></div>` : '';
+  const promptBox = (s.prompt_image || s.prompt_video) ? `<details class="prompt-box ${gap ? 'gap' : ''}" ${gap ? 'open' : ''}><summary>${gap ? 'Sem mídia aprovada · prompt pronto' : 'Prompt para gerar com IA'}</summary>${promptRow('image', s.prompt_image)}${promptRow('video', s.prompt_video)}</details>` : '';
+  const visualInfo = s.visual_description ? `<small class="hint"><b>Deve aparecer:</b> ${esc(s.visual_description)}</small>` : '';
   const searchUsageInfo = s.search_usage ? `<small class="hint">Consultas aos bancos: ${Number(s.search_usage.requests || 0)}/${Number(s.search_usage.limit || 0)}${s.search_usage.limit_reached ? ' · limite atingido' : ''}</small>` : '';
   const open = S.genOpen[s.id];
   const genBox = open && !stockOnly ? `<div class="gen-box"><div class="seg"><button type="button" class="${open.kind === 'image' ? 'on' : ''}" data-genkind="image">Imagem · Nano Banana</button><button type="button" class="${open.kind === 'video' ? 'on' : ''}" data-genkind="video">Vídeo · Veo</button></div><textarea data-genprompt placeholder="Descreva a cena…">${esc(open.prompt)}</textarea><div class="row">${open.kind === 'video' ? `<select data-gensec style="width:auto">${[4, 6, 8].map(n => `<option value="${n}" ${open.seconds === n ? 'selected' : ''}>${n} s</option>`).join('')}</select>` : ''}<button type="button" class="btn primary small" data-gen="go">${ic('spark')} Gerar</button><button type="button" class="btn ghost small" data-gen="close">Fechar</button></div><small class="hint">${open.kind === 'video' ? 'O Veo cobra por segundo na sua chave Gemini e leva alguns minutos.' : 'A imagem sai em alguns segundos e entra nas opções da cena.'}</small></div>` : '';
@@ -1994,10 +2016,10 @@ function sceneHtml(s, i, p) {
   </div>` : '';
 
   return `<article class="scene" data-scene="${s.id}" data-i="${i}"><div class="scene-pv">${img}<span class="scene-no">CENA ${String(i + 1).padStart(2, '0')}</span><span class="scene-t">${fmtTime(s.start)} – ${fmtTime(s.end)}</span>${o ? `<span class="scene-type" style="top:8px;bottom:auto;right:auto">${o.media_type === 'video' ? 'VÍDEO' : 'FOTO'}</span>` : ''}</div>
-  <div class="scene-body"><div class="scene-text">${esc(s.text)}</div>
+  <div class="scene-body"><div class="scene-text">${esc(s.text)}</div>${visualInfo}
   <div class="q-row"><input type="text" data-q value="${esc(s.query || '')}" maxlength="160" title="Termos de busca"><button type="button" class="mini" data-act2="research" title="Buscar de novo">${ic('search')}</button></div>
   ${opts.length ? `<div class="opt-strip">${strip}</div>${line}${matchInfo}${verificationInfo}` : `<div class="scene-empty">Nenhuma mídia compatível foi encontrada. Mude a busca, escolha outras fontes ou envie um arquivo.${esc(rejectedInfo)}</div>`}
-  ${searchUsageInfo}
+  ${promptBox}${searchUsageInfo}
   ${(s.search_notes || []).length ? `<small class="hint">${esc(s.search_notes.join(' · '))}</small>` : ''}
   <div class="scene-actions"><label class="btn ghost upl">${ic('upload')} Meu arquivo<input type="file" data-upload accept=".jpg,.jpeg,.png,.webp,.mp4,.mov,.webm,.m4v"></label>${flowOk ? `<button type="button" class="btn ghost" data-act2="gen">${ic('spark')} Gerar com IA</button>` : ''}<button type="button" class="btn ghost" data-act2="yt">${ic('film')} YouTube</button></div>
   ${ytBox}${genBox}${genMsg}</div></article>`;
@@ -2032,6 +2054,12 @@ $('#sceneGrid').addEventListener('click', async e => {
       const q = $('[data-q]', card).value.trim(); a2.disabled = true; a2.innerHTML = '<span class="spin"></span>';
       const r = await jpost(`/api/projects/${id}/scenes/${sid}/search`, { query: q || null }); replaceScene(r.scene);
       if (r.messages?.length) toast(r.messages[0]);
+    } else if (a2 && (a2.dataset.act2 === 'copy-prompt' || a2.dataset.act2 === 'gen-prompt')) {
+      const sc = p.scenes.find(x => x.id === sid), kind = a2.dataset.kind, text = kind === 'video' ? sc.prompt_video : sc.prompt_image;
+      if (a2.dataset.act2 === 'copy-prompt') { await navigator.clipboard.writeText(text); return toast('Prompt copiado.'); }
+      if (!window.confirm(`Gerar ${kind === 'video' ? 'um vídeo' : 'uma imagem'} para esta cena? Isso consome créditos do Flow ou, sem o Flow Agent, cobra na sua chave Gemini.`)) return;
+      await jpost(`/api/projects/${id}/scenes/${sid}/generate`, { kind, prompt: text, seconds: 6 });
+      await refetch(); startPoll(); toast('Geração enviada.');
     } else if (a2 && a2.dataset.act2 === 'gen') {
       const sc = p.scenes.find(x => x.id === sid); S.genOpen[sid] = S.genOpen[sid] || { kind: 'image', seconds: 6, prompt: (sc.text || '').slice(0, 300) }; replaceScene(sc);
     } else if (a2 && a2.dataset.act2 === 'yt') {
@@ -2074,7 +2102,7 @@ $('#sceneGrid').addEventListener('click', async e => {
       await jpost(`/api/projects/${id}/scenes/${sid}/generate`, { kind: o.kind, prompt: o.prompt, seconds: o.seconds });
       delete S.genOpen[sid]; await refetch(); startPoll(); toast('Geração enviada ao Google.');
     }
-  } catch (err) { toast(err.message); if (a2) { a2.disabled = false; a2.innerHTML = ic('search'); } }
+  } catch (err) { toast(err.message); if (a2) { a2.disabled = false; if (a2.dataset.act2 === 'research') a2.innerHTML = ic('search'); } }
 });
 $('#sceneGrid').addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.matches('[data-q]')) { e.preventDefault(); $('[data-act2="research"]', e.target.closest('.scene')).click(); } });
 $('#sceneGrid').addEventListener('change', async e => {

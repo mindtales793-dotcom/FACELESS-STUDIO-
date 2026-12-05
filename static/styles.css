@@ -493,3 +493,13 @@ details.fold .fold-body{padding:18px}
 .doctor-check.status-warning .doctor-state{color:var(--amber)}
 .doctor-check.status-error .doctor-state{color:#ff788d}
 @media(max-width:760px){.doctor-results{grid-template-columns:1fr}}
+
+/* Diretor de IA: prompt pronto e prévias reprovadas */
+.prompt-box { border: 1px solid var(--line2); border-radius: 8px; padding: 8px 10px; font-size: 12px; }
+.prompt-box.gap { border-color: #d9a441; background: rgba(217, 164, 65, .08); }
+.prompt-box summary { cursor: pointer; font-weight: 600; }
+.prompt-row { margin-top: 8px; display: grid; gap: 6px; }
+.prompt-row p { margin: 0; color: var(--muted); overflow-wrap: anywhere; }
+.opt.rej img { opacity: .38; filter: grayscale(.7); }
+.scene-tools { flex-wrap: wrap; }
+#bulkUpload { display: none; }

@@ -435,7 +435,11 @@ def auto_pick(scenes: list[dict[str, Any]], pref: str, ratio: str, video_percent
         options = scene.get("options") or []
         if not options:
             continue
-        usable = [(i, option) for i, option in enumerate(options) if not option.get("preview_only")]
+        usable = [(i, option) for i, option in enumerate(options)
+                  if not option.get("preview_only") and option.get("media_match_status") != "rejected"]
+        if any(option.get("media_match_status") == "approved" for _, option in usable):
+            usable = [(i, option) for i, option in usable
+                      if option.get("media_match_status") == "approved" or option.get("local_file")]
         if not usable:
             # Candidatos do YouTube precisam passar pela extração autorizada antes do render.
             scene["selected"] = -1
@@ -474,6 +478,7 @@ def auto_pick(scenes: list[dict[str, Any]], pref: str, ratio: str, video_percent
                 else:
                     score -= 2.5
             score += _quality_score(option)
+            score += float(option.get("media_match_score") or 0) / 6.0
             score -= min(3.0, provider_use.get(str(option.get("provider")), 0) * 0.35)
             if score > best_score:
                 best_i, best_score = i, score

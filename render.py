@@ -180,7 +180,11 @@ def ensure_media(pid: str, T: Tracker, p0: int | None = 2, p1: int | None = 22) 
     def work(idx: int, scene: dict[str, Any]):
         options = scene.get("options", [])
         selected = int(scene.get("selected", 0))
-        order = ([selected] if 0 <= selected < len(options) else []) + [i for i in range(len(options)) if i != selected]
+        # Reservas automáticas nunca incluem o que a IA reprovou nem candidatos que exigem autorização.
+        order = ([selected] if 0 <= selected < len(options) else []) + [
+            i for i, o in enumerate(options)
+            if i != selected and not o.get("preview_only") and o.get("media_match_status") != "rejected"
+        ]
         for attempt, i in enumerate(order[:3]):
             try:
                 path = _fetch_option(folder, options[i])

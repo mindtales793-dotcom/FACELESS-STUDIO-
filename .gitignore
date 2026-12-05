@@ -50,3 +50,7 @@ data/
 
 # Logs
 *.log
+
+# Flow Agent (terceiros): pode guardar cookies da sua conta Google
+flow-agent-main/
+flow-agent.zip

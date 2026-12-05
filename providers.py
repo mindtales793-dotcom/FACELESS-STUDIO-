@@ -94,7 +94,7 @@ def _asset_option(*, provider: str, media_type: str, asset_id: Any, download_url
         "license": license_name, "width": width, "height": height,
         "duration": duration, "download_location": download_location,
     }
-    for key in ("title", "tags", "description", "downloads", "likes", "views", "relevance", "preview_only", "requires_permission", "frame_from_video"):
+    for key in ("title", "tags", "description", "downloads", "likes", "views", "relevance", "preview_only", "requires_permission", "frame_from_video", "preview_frames"):
         if extra.get(key) not in (None, "", []):
             option[key] = extra[key]
     return option
@@ -187,12 +187,17 @@ def pexels_search(query: str, api_key: str, media_type: str, per: int, orientati
             # prefere ~720p: não baixa originais 4K
             files.sort(key=lambda f: (abs(max(f.get("width") or 0, f.get("height") or 0) - 1280), max(f.get("width") or 0, f.get("height") or 0) > 1920))
             chosen = files[0]
+            # Quadros do começo, meio e fim: a IA confere o vídeo, não só a capa.
+            frames = [f.get("picture") for f in video.get("video_pictures", []) if f.get("picture")]
+            if len(frames) >= 3:
+                frames = [frames[0], frames[len(frames) // 2], frames[-1]]
             options.append(_asset_option(
                 provider="Pexels", media_type="video", asset_id=video.get("id", ""),
                 download_url=chosen["link"], thumbnail=video.get("image", ""),
                 source_url=video.get("url", ""), creator=video.get("user", {}).get("name", "Pexels creator"),
                 license_name="Pexels License", width=chosen.get("width"), height=chosen.get("height"),
                 duration=video.get("duration"), tags=video.get("tags"), description=video.get("url", ""),
+                preview_frames=frames,
             ))
         _cache_write(cache_key, options)
         return options
@@ -586,7 +591,8 @@ def generate_ai_search_variations(query: str, context: str = "", count: int = 4)
                 "Content-Type": "application/json",
             },
             json={
-                "model": os.getenv("OPENROUTER_MODEL") or "google/gemini-2.5-flash",
+                # Sempre o roteador gratuito: esta chamada acontece uma vez por cena.
+                "model": "openrouter/free",
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0.4,
                 "max_tokens": 200,
@@ -782,7 +788,8 @@ def order_options(options: list[dict[str, Any]], pref: str) -> list[dict[str, An
 def search_scene_assets(query: str, sources: list[str], source_counts: dict[str, int], *, per: int = 3,
                         orientation: str = "landscape", pref: str = "mixed", project_id: str = "",
                         queries: list[str] | None = None, smart: bool = True,
-                        max_requests: int = 12, usage: dict[str, Any] | None = None) -> tuple[list[dict[str, Any]], list[str]]:
+                        max_requests: int = 12, usage: dict[str, Any] | None = None,
+                        ai_variations: bool = True, primary_first: bool = False) -> tuple[list[dict[str, Any]], list[str]]:
     options: list[dict[str, Any]] = []
     messages: list[str] = []
     per = max(1, min(8, int(per)))
@@ -809,13 +816,12 @@ def search_scene_assets(query: str, sources: list[str], source_counts: dict[str,
     # configurada. Transforma consultas genéricas (ex: "cidade") em variações
     # específicas (ex: "rua movimentada cidade noite chuva neons"), melhorando
     # drasticamente a relevância dos resultados nos bancos de stock.
-    ai_variations: list[str] = []
-    if (os.getenv("OPENROUTER_API_KEY") or "").strip():
+    if ai_variations and (os.getenv("OPENROUTER_API_KEY") or "").strip():
         try:
-            ai_variations = generate_ai_search_variations(query, "", 4)
+            variations = generate_ai_search_variations(query, "", 4)
         except Exception:
-            ai_variations = []
-        for av in ai_variations:
+            variations = []
+        for av in variations:
             av_clean = " ".join(str(av).split())[:160]
             if av_clean and av_clean.lower() not in {q.lower() for q in query_list}:
                 query_list.append(av_clean)
@@ -934,7 +940,15 @@ def search_scene_assets(query: str, sources: list[str], source_counts: dict[str,
     # visual antes de gastar o orçamento repetindo fontes para o primeiro cue.
     # A fonte é alternada para distribuir as consultas entre os provedores.
     used_sources_by_query: dict[str, set[str]] = {}
-    for q_index, q in enumerate(query_list):
+    if primary_first and query_list:
+        # A busca mais específica passa por várias fontes (2/3 do orçamento) antes das alternativas.
+        share = max_requests if len(query_list) == 1 else max(1, (max_requests * 2) // 3)
+        for source in source_list[:share]:
+            if query_list[0] not in queries_used:
+                queries_used.append(query_list[0])
+            if plan_request(source, query_list[0]):
+                used_sources_by_query.setdefault(query_list[0], set()).add(source)
+    for q_index, q in enumerate([] if primary_first else query_list):
         if requests_made >= max_requests or not source_list:
             break
         if q not in queries_used:
@@ -945,16 +959,19 @@ def search_scene_assets(query: str, sources: list[str], source_counts: dict[str,
 
     # Segunda rodada: amplia a variedade de fontes para cada cue enquanto houver
     # orçamento. A primeira rodada já tentou cobrir todos os cues disponíveis.
-    for q in query_list:
+    pairs = [(q, source) for q in query_list for source in source_list]
+    if primary_first and len(query_list) > 1:
+        # O orçamento que sobrou vai para as buscas alternativas, alternando entre elas.
+        pairs = [(q, source) for source in source_list for q in query_list[1:]] + [(query_list[0], s) for s in source_list]
+    for q, source in pairs:
         if requests_made >= max_requests:
             break
-        for source in source_list:
-            if requests_made >= max_requests:
-                break
-            if source in used_sources_by_query.get(q, set()):
-                continue
-            if plan_request(source, q):
-                used_sources_by_query.setdefault(q, set()).add(source)
+        if source in used_sources_by_query.get(q, set()):
+            continue
+        if plan_request(source, q):
+            used_sources_by_query.setdefault(q, set()).add(source)
+            if q not in queries_used:
+                queries_used.append(q)
 
     # Executa as consultas planejadas em paralelo: uma fonte lenta (Storyblocks,
     # Prelinger, YouTube) não bloqueia as demais. O resultado final já é ordenado
