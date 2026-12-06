@@ -100,7 +100,10 @@ def record(model: str, task: str) -> None:
 
 
 def choose(task: str = "text", preferred: str | None = None) -> str:
-    models = list_free_models()
+    try:
+        models = list_free_models()
+    except Exception:  # catálogo fora do ar: o roteador gratuito escolhe o modelo
+        models = []
     compatible = [m for m in models if task != "vision" or m.get("vision")]
     if preferred and any(m["id"] == preferred for m in compatible):
         return preferred
@@ -112,7 +115,10 @@ def choose(task: str = "text", preferred: str | None = None) -> str:
 
 
 def public_status(force: bool = False) -> dict[str, Any]:
-    models = list_free_models(force=force)
+    try:
+        models = list_free_models(force=force)
+    except Exception:
+        models = []
     usage = _read_usage()
     day = _today()
     if usage.get("date") != day:

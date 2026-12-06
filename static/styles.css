@@ -506,3 +506,7 @@ details.fold .fold-body{padding:18px}
 .yt-found-box { border: 1px solid var(--cyan); border-radius: 8px; padding: 8px 10px; font-size: 12px; display: grid; gap: 6px; }
 .yt-found-box p { margin: 0; color: var(--muted); overflow-wrap: anywhere; }
 .opt.yt-found { outline: 2px solid var(--cyan); outline-offset: -2px; }
+.flow-step { font-size: 12px; padding: 4px 0; }
+.flow-step.ok b { color: var(--green, #4ade80); }
+.flow-step.bad b { color: var(--amber, #fbbf24); }
+.flow-step p { margin: 2px 0 0 14px; color: var(--muted); overflow-wrap: anywhere; }

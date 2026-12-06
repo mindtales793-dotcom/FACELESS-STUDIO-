@@ -431,3 +431,40 @@ def test_localizador_do_youtube_nunca_usa_modelo_pago(monkeypatch):
         youtube_mgr.locate_youtube_moment("https://youtu.be/abcdefghijk", "uma fábrica", model="openai/gpt-4o",
                                           fallback_models=["google/gemini-2.5-flash"], source_duration=60)
     assert used == ["openrouter/free"]
+
+
+# ------------------------------------------------------------------ Flow Agent: diagnóstico
+
+def test_status_do_flow_agent_aponta_a_etapa_que_falta(monkeypatch, tmp_path):
+    monkeypatch.setattr(store, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(main, "_flow_agent_config", lambda: {"ativo": True, "url": "http://flow.test"})
+    monkeypatch.setattr(main.project_config, "update_system_config", lambda patch: patch)
+    routes = {}
+
+    class Resp:
+        def __init__(self, code, body):
+            self.ok, self.status_code, self._b, self.text = code < 400, code, body, str(body)
+            self.headers = {"content-type": "application/json"}
+
+        def json(self):
+            return self._b
+
+    monkeypatch.setattr(main.requests, "get", lambda url, **k: routes[url.replace("http://flow.test", "")])
+
+    # 1) servidor desligado
+    def down(url, **k):
+        raise main.requests.ConnectionError("recusou")
+    monkeypatch.setattr(main.requests, "get", down)
+    r = main.flow_agent_status_route()
+    assert not r["online"] and [s["ok"] for s in r["etapas"]] == [True, False] and "iniciar_flow_agent" in r["etapas"][1]["ajuda"]
+
+    # 2) servidor ligado, mas sem conta Google na extensão
+    monkeypatch.setattr(main.requests, "get", lambda url, **k: routes[url.replace("http://flow.test", "")])
+    routes.update({"/health": Resp(200, {"status": "ok", "engine": True}), "/api/v1/balance": Resp(502, {"detail": "no accounts"})})
+    r = main.flow_agent_status_route()
+    assert r["online"] and r["contas_conectadas"] == 0 and r["etapas"][-1]["ok"] is False and "extensão" in r["etapas"][-1]["ajuda"]
+
+    # 3) tudo certo
+    routes["/api/v1/balance"] = Resp(200, {"accounts": [{"id": "a"}], "total_credits": 120})
+    r = main.flow_agent_status_route()
+    assert r["contas_conectadas"] == 1 and r["creditos"] == 120 and r["ultimo_status"] == "pronto" and all(s["ok"] for s in r["etapas"])

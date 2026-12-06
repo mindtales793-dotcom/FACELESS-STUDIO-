@@ -2951,7 +2951,7 @@ async function loadFlowAgentConfig() {
   const urlInp = $('#flowAgentUrl');
   const statusPill = $('#flowAgentStatusPill');
   const statusMsg = $('#flowAgentStatusMsg');
-  if (enabled) enabled.checked = !!cfg.ativo;
+  if (enabled) { enabled.checked = !!cfg.ativo; enabled.closest('.switch')?.classList.toggle('on', enabled.checked); }
   if (urlInp) urlInp.value = cfg.url || 'http://localhost:8001';
   if (statusPill) {
     statusPill.className = cfg.ativo ? 'pill ok' : 'pill off';
@@ -2969,28 +2969,21 @@ async function testFlowAgentConnection() {
   const statusPill = $('#flowAgentStatusPill');
   if (!urlInp || !urlInp.value.trim()) return toast('Informe a URL do servidor Flow Agent.');
   btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Testando…';
-  detail.hidden = true;
+  detail.style.display = 'none';
   try {
     const res = await jpost('/api/flow-agent/config', {
       ativo: enabled.checked,
       url: urlInp.value.trim(),
     });
     const st = await api('/api/flow-agent/status');
-    if (st.online) {
-      statusPill.className = 'pill ok';
-      statusPill.textContent = '● Online';
-      msg.textContent = 'Servidor respondendo.';
-      detail.hidden = false;
-      detail.innerHTML = `<b>Contas conectadas:</b> ${st.contas_conectadas || 0}<br><b>URL:</b> ${st.url}<br><b>Status:</b> ${st.ultimo_status}`;
-      toast('Flow Agent online!');
-    } else {
-      statusPill.className = 'pill off';
-      statusPill.textContent = '○ Offline';
-      msg.textContent = 'Servidor não respondeu.';
-      detail.hidden = false;
-      detail.innerHTML = `<b>Erro:</b> ${st.ultimo_status || 'Desconhecido'}<br>Certifique-se de que o servidor está rodando em ${urlInp.value.trim()}`;
-      toast('Flow Agent não respondeu.');
-    }
+    const steps = (st.etapas || []).map(s => `<div class="flow-step ${s.ok ? 'ok' : 'bad'}"><b>${s.ok ? '✓' : '✗'} ${esc(s.titulo)}</b>${s.ajuda ? `<p>${esc(s.ajuda)}</p>` : ''}</div>`).join('');
+    const ready = (st.etapas || []).length > 0 && (st.etapas || []).every(s => s.ok);
+    statusPill.className = ready ? 'pill ok' : 'pill off';
+    statusPill.textContent = ready ? '● Pronto' : (st.online ? '◐ Incompleto' : '○ Offline');
+    msg.textContent = ready ? 'Tudo certo para gerar.' : 'Siga o que está marcado com ✗.';
+    detail.style.display = 'block';
+    detail.innerHTML = steps + (ready && st.creditos != null ? `<p>Créditos disponíveis: <b>${esc(String(st.creditos))}</b></p>` : '');
+    toast(ready ? 'Flow Agent pronto!' : 'Conexão incompleta: veja os passos.');
   } catch (err) {
     statusPill.className = 'pill off';
     statusPill.textContent = '○ Erro';
@@ -3048,6 +3041,7 @@ $('#viewFlow')?.addEventListener('click', async e => {
 });
 $('#viewFlow')?.addEventListener('change', e => {
   if (e.target.id === 'flowAgentEnabled') {
+    e.target.closest('.switch')?.classList.toggle('on', e.target.checked);
     const btn = $('#flowAgentTestBtn');
     if (btn) btn.disabled = false;
   }

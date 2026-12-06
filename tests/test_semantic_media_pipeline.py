@@ -19,6 +19,8 @@ Até que finalmente comprou seu primeiro carro.
 
 
 class FakeResponse:
+    status_code = 200
+
     def __init__(self, payload):
         self.payload = payload
 
@@ -97,6 +99,8 @@ def test_sem_openrouter_usa_agrupamento_temporal(monkeypatch):
 def test_openrouter_localiza_trecho_do_youtube_e_aplica_limite_da_cena(monkeypatch):
     import youtube_mgr
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     monkeypatch.setattr(youtube_mgr, "_youtube_video_duration", lambda _url: 120.0)
     captured = {}
 
@@ -127,12 +131,15 @@ def test_openrouter_localiza_trecho_do_youtube_e_aplica_limite_da_cena(monkeypat
     assert result["end_seconds"] == 53.5
     assert result["duration"] == 8.0
     assert result["confidence"] == 0.91
+    assert captured["payload"]["model"] == "openrouter/free"  # nunca modelo pago
 
 
 def test_openrouter_locator_rejeita_video_sem_cena_compativel(monkeypatch):
     import pytest
     import youtube_mgr
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     monkeypatch.setattr(youtube_mgr, "_youtube_video_duration", lambda _url: 80.0)
 
     def fake_post(_url, **_kwargs):
@@ -184,7 +191,7 @@ def test_stock_only_mantem_youtube_como_fonte_real_e_separa_modelo_de_visao(monk
     assert "openverse_image" in cfg["sources"]
     assert cfg["stock_only"] is True
     assert cfg["semantic_scene_grouping"] is True
-    assert cfg["openrouter_vision_model"] == "google/gemini-2.5-flash"
+    assert cfg["openrouter_vision_model"] == "openrouter/free"  # modelo pago é trocado pelo gratuito
 
 
 

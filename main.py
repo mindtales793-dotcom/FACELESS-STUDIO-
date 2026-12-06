@@ -2022,35 +2022,57 @@ def save_flow_agent_config_route(body: FlowAgentConfigBody):
 
 @app.get("/api/flow-agent/status")
 def flow_agent_status_route():
-    """Verifica se o servidor Flow Agent está online e quantas contas estão conectadas."""
+    """Diagnóstico em etapas: servidor local, sessão do Google (extensão) e créditos."""
     cfg = _flow_agent_config()
     url = cfg.get("url", "http://localhost:8001").rstrip("/")
+    steps: list[dict[str, Any]] = []
+    out: dict[str, Any] = {"online": False, "url": url, "contas_conectadas": 0, "creditos": None,
+                           "ultimo_status": "", "detalhe": None, "etapas": steps}
+
+    def step(ok: bool, title: str, help_text: str = "") -> bool:
+        steps.append({"ok": ok, "titulo": title, "ajuda": "" if ok else help_text})
+        return ok
+
+    step(bool(cfg.get("ativo")), "Flow Agent ativado no app", "Ligue a opção 'Ativar Flow Agent' e salve.")
     try:
         r = requests.get(f"{url}/health", timeout=5)
+        out["ultimo_status"] = "online" if r.ok else f"erro_http_{r.status_code}"
         if r.ok:
-            data = r.json()
-            return {
-                "online": True,
-                "url": url,
-                "contas_conectadas": cfg.get("contas_conectadas", 0),
-                "ultimo_status": "online",
-                "detalhe": data,
-            }
-        return {
-            "online": False,
-            "url": url,
-            "contas_conectadas": cfg.get("contas_conectadas", 0),
-            "ultimo_status": f"erro_http_{r.status_code}",
-            "detalhe": None,
-        }
+            out["online"] = True
+            out["detalhe"] = r.json() if r.headers.get("content-type", "").startswith("application/json") else None
     except Exception as exc:
-        return {
-            "online": False,
-            "url": url,
-            "contas_conectadas": cfg.get("contas_conectadas", 0),
-            "ultimo_status": f"offline: {str(exc)[:200]}",
-            "detalhe": None,
-        }
+        out["ultimo_status"] = f"offline: {str(exc)[:200]}"
+    if not step(out["online"], f"Servidor local respondendo em {url}",
+                "Rode iniciar_flow_agent.bat e mantenha as duas janelas pretas abertas. Se ainda não instalou, rode INSTALAR_FLOW_AGENT_WINDOWS.bat."):
+        return out
+
+    detail = out["detalhe"] if isinstance(out["detalhe"], dict) else {}
+    if not step(detail.get("engine", True) is not False, "Motor do Flow Agent encontrado",
+                "O arquivo bin\\flow-windows.exe não foi encontrado (o antivírus pode tê-lo removido). Rode o instalador de novo."):
+        return out
+
+    accounts, credits, reason = 0, None, ""
+    try:
+        b = requests.get(f"{url}/api/v1/balance", timeout=25)
+        if b.ok:
+            data = b.json() if isinstance(b.json(), dict) else {}
+            accounts = len(data.get("accounts") or [])
+            credits = data.get("total_credits")
+        else:
+            reason = (b.text or "")[:160]
+    except Exception as exc:
+        reason = str(exc)[:160]
+    out["contas_conectadas"], out["creditos"] = accounts, credits
+    step(accounts > 0, "Conta Google do Flow conectada pela extensão" + (f" ({accounts})" if accounts else ""),
+         "No Chrome, instale a extensão (pasta flow-agent-main\\flow-extension), abra https://labs.google/fx/tools/flow "
+         "logado e deixe a janela 'bridge' aberta." + (f" Detalhe: {reason}" if reason else ""))
+    if accounts:
+        out["ultimo_status"] = "pronto"
+    try:
+        project_config.update_system_config({"flow_agent": {"contas_conectadas": accounts, "ultimo_status": out["ultimo_status"]}})
+    except Exception:
+        pass
+    return out
 
 
 @app.post("/api/flow-agent/image")

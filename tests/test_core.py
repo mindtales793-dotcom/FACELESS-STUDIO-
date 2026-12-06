@@ -320,7 +320,8 @@ def test_normalize_settings_limita_percentual_e_duracao_de_clipes():
     })
     assert cfg["video_percent"] == 100
     assert cfg["max_video_seconds"] == 10
-    assert cfg["openrouter_model"] == "google/gemini-2.5-flash"
+    # Trava de custo: modelo pago do OpenRouter é trocado pelo roteador gratuito.
+    assert cfg["openrouter_model"] == "openrouter/free"
     assert cfg["max_search_requests"] == 24
 
     cfg = main.normalize_settings({"video_percent": -5, "max_video_seconds": 0, "max_search_requests": 0})
@@ -361,6 +362,8 @@ def test_openrouter_gera_consultas_com_contexto_e_nota_de_movimento(monkeypatch)
     captured = {}
 
     class FakeResponse:
+        status_code = 200
+
         def raise_for_status(self):
             return None
 
@@ -383,13 +386,13 @@ def test_openrouter_gera_consultas_com_contexto_e_nota_de_movimento(monkeypatch)
         "O carro acelera pela estrada.",
         idioma="pt",
         contexto="O documentário explica como o trânsito muda a vida nas grandes cidades.",
-        model="google/gemini-2.5-flash",
+        model="openrouter/free",
     )
     assert plan["provider"] == "openrouter"
     assert plan["motion_score"] == 92
     assert plan["recommended_media"] == "video"
     assert "contexto" in captured["body"]["messages"][1]["content"].lower()
-    assert captured["body"]["model"] == "google/gemini-2.5-flash"
+    assert captured["body"]["model"] == "openrouter/free"
 
 
 def test_storyblocks_assinatura_hmac_tem_formato_valido():
@@ -427,7 +430,7 @@ def test_youtube_thumbnail_source_cria_imagem_com_aviso(monkeypatch):
     )
     assert options
     assert options[0]["media_type"] == "image"
-    assert options[0]["provider"] == "YouTube · quadro"
+    assert options[0]["provider"] == "YouTube · quadro real"
     assert options[0]["requires_permission"] is True
     assert options[0]["frame_from_video"] is True
     assert options[0]["download_url"].startswith("https://www.youtube.com/watch")
@@ -552,6 +555,7 @@ def test_openrouter_visual_sem_chave_nao_quebra_busca(monkeypatch):
 def test_limite_global_de_consultas_por_cena(monkeypatch):
     import providers
 
+    providers._SCENE_SEARCH_CACHE.clear()  # o resultado não pode depender de testes anteriores
     chamadas = []
 
     def fake_search(query, api_key, media_type, per, orientation):
@@ -571,11 +575,12 @@ def test_limite_global_de_consultas_por_cena(monkeypatch):
         usage=usage,
     )
 
-    assert chamadas == [
+    # As consultas rodam em paralelo: a ordem de chegada não é garantida.
+    assert sorted(chamadas) == sorted([
         ("consulta principal", "video"),
         ("consulta dois", "image"),
         ("consulta três", "video"),
-    ]
+    ])
     assert options == []
     assert usage["requests"] == 3
     assert usage["limit"] == 3
