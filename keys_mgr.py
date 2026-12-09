@@ -55,6 +55,15 @@ KEY_DEFINITIONS = [
         "kind": "video",
     },
     {
+        "id": "smithsonian",
+        "env": "SMITHSONIAN_API_KEY",
+        "name": "Smithsonian Open Access",
+        "category": "Bancos de Mídia",
+        "blurb": "Acervo de museus (imagens CC0). A chave é gratuita no api.data.gov.",
+        "link": "https://api.data.gov/signup/",
+        "kind": "image",
+    },
+    {
         "id": "storyblocks",
         "env": "STORYBLOCKS_API_KEY",
         "name": "Storyblocks · API Key",
@@ -116,6 +125,15 @@ KEY_DEFINITIONS = [
         "blurb": "Transcrição da narração (SRT sincronizado) e IA reserva para a busca de mídia.",
         "link": "https://console.groq.com/keys",
         "kind": "audio",
+    },
+    {
+        "id": "useapi",
+        "env": "USEAPI_TOKEN",
+        "name": "useapi.net · Google Flow API (pago, opcional)",
+        "category": "Inteligência Artificial",
+        "blurb": "Gera imagem e vídeo na SUA conta do Google Flow sem extensão do Chrome. Serviço de terceiros por assinatura (~US$ 15/mês). Ative na aba Flow AI.",
+        "link": "https://useapi.net/docs/api-google-flow-v1",
+        "kind": "ai",
     },
     {
         "id": "app_password",
@@ -247,6 +265,12 @@ def test_provider_key(key_id: str, key_value: str | None = None) -> dict[str, An
                 return {"ok": True, "message": "Conexão com Unsplash OK! Chave de acesso autorizada."}
             return {"ok": False, "message": f"Unsplash recusou a chave (código {r.status_code}): {r.text[:200]}"}
 
+        elif key_id == "smithsonian":
+            r = requests.get("https://api.si.edu/openaccess/api/v1.0/search", params={"q": "nature", "api_key": key, "rows": 1}, timeout=15)
+            if r.status_code == 200:
+                return {"ok": True, "message": "Smithsonian Open Access OK! Chave autorizada."}
+            return {"ok": False, "message": f"Smithsonian recusou a chave (código {r.status_code}): {r.text[:200]}"}
+
         elif key_id == "coverr":
             r = requests.get("https://api.coverr.co/videos", headers={"x-api-key": key}, params={"page_size": 1}, timeout=15)
             if r.status_code == 200:
@@ -325,6 +349,18 @@ def test_provider_key(key_id: str, key_value: str | None = None) -> dict[str, An
             except Exception:
                 detail = r.text[:200]
             return {"ok": False, "message": f"Groq recusou a chave (código {r.status_code}): {detail}"}
+
+        elif key_id == "useapi":
+            r = requests.get("https://api.useapi.net/v1/google-flow/accounts",
+                             headers={"Authorization": f"Bearer {key}", "Accept": "application/json", "User-Agent": "FacelessStudio/1.0"}, timeout=20)
+            if r.status_code == 200:
+                try:
+                    data = r.json()
+                    total = len(data) if isinstance(data, list) else len((data or {}).get("accounts", data if isinstance(data, dict) else []))
+                except ValueError:
+                    total = 0
+                return {"ok": True, "message": f"useapi.net conectado! Contas do Google Flow ligadas: {total}."}
+            return {"ok": False, "message": f"useapi.net recusou o token (código {r.status_code}): {r.text[:160]}"}
 
         elif key_id == "app_password":
             return {"ok": True, "message": f"Senha de acesso configurada ({len(key)} caracteres)."}

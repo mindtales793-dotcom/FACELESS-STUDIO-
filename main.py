@@ -28,6 +28,9 @@ from starlette.responses import Response
 
 import ai_director
 import ai_providers
+import auto_queue
+import channel_library
+import credits
 import doctor
 import flow
 import free_models
@@ -47,8 +50,10 @@ import narration_engine as nar
 import narration_proxy as nar_proxy
 import providers
 import project_config
+import quota_tracker
 import scene_planner
 import styles
+import useapi_client
 import youtube_director
 import youtube_mgr
 from capcut import build_capcut_package
@@ -101,7 +106,7 @@ def normalize_settings(raw: dict[str, Any] | None, base: dict[str, Any] | None =
     out["quality"] = raw.get("quality", cur.get("quality", "720p"))
     if out["quality"] not in ("720p", "1080p"):
         out["quality"] = "720p"
-    default_sources = [s["id"] for s in providers.public_sources() if s["kind"] in ("video", "image") and s["ready"]]
+    default_sources = [s["id"] for s in providers.public_sources() if s["kind"] in ("video", "image") and s["ready"] and s["id"] not in providers.OPT_IN_SOURCES]
     if "youtube_video" not in default_sources:
         default_sources.append("youtube_video")
     sources = raw.get("sources", cur.get("sources", default_sources))
@@ -129,6 +134,13 @@ def normalize_settings(raw: dict[str, Any] | None, base: dict[str, Any] | None =
     out["youtube_mode"] = raw.get("youtube_mode", cur.get("youtube_mode", "suggest"))
     if out["youtube_mode"] not in youtube_director.MODES:
         out["youtube_mode"] = "suggest"
+    # Biblioteca do canal, anti-repetição, filtro de qualidade e identidade visual fixa.
+    out["use_library"] = bool(raw.get("use_library", cur.get("use_library", True)))
+    out["anti_repeat"] = bool(raw.get("anti_repeat", cur.get("anti_repeat", True)))
+    out["anti_repeat_videos"] = int(_num(raw.get("anti_repeat_videos", cur.get("anti_repeat_videos", 5)), 1, 30, 5))
+    out["quality_filter"] = bool(raw.get("quality_filter", cur.get("quality_filter", True)))
+    out["visual_style"] = " ".join(str(raw.get("visual_style", cur.get("visual_style", ""))).split())[:200]
+    out["visual_character"] = " ".join(str(raw.get("visual_character", cur.get("visual_character", ""))).split())[:260]
     out["per_source"] = int(_num(raw.get("per_source", cur.get("per_source", 3)), 1, 8, 3))
     # Limite global de consultas aos bancos por cena (cada fonte x consulta conta como uma).
     out["max_search_requests"] = int(_num(raw.get("max_search_requests", cur.get("max_search_requests", 12)), 1, 24, 12))
@@ -231,7 +243,7 @@ def _search_with_director(pid: str, T: Tracker, settings: dict[str, Any], only_i
     totals = media_pipeline.run(pid, T, only_ids)
 
     def pick(s: dict[str, Any]) -> None:
-        chosen = [sc for sc in s["scenes"] if only_ids is None or sc["id"] in only_ids]
+        chosen = [sc for sc in s["scenes"] if (sc["id"] in only_ids if only_ids is not None else not sc.get("locked"))]
         auto_pick(chosen, settings["media_pref"], settings["ratio"], settings.get("video_percent", 50))
         s["scenes_rev"] = int(s.get("scenes_rev", 0)) + 1
     patch_state(pid, pick)
@@ -745,6 +757,7 @@ def run_capcut_job(pid: str) -> None:
 class SceneUpdate(BaseModel):
     selected: int | None = None
     query: str | None = None
+    locked: bool | None = None
 
 
 class SceneSearchBody(BaseModel):
@@ -3402,6 +3415,10 @@ def update_scene(project_id: str, scene_id: str, body: SceneUpdate):
         sc = _find_scene(s, scene_id)
         if body.selected is not None:
             sc["selected"] = body.selected
+            sc.pop("media_option", None)  # o crédito passa a seguir a nova escolha
+            sc.pop("media_focus", None)
+        if body.locked is not None:
+            sc["locked"] = bool(body.locked)
         if body.query is not None and body.query.strip():
             sc["query"] = body.query.strip()[:160]
         s["scenes_rev"] = int(s.get("scenes_rev", 0)) + 1
@@ -4264,3 +4281,271 @@ def delete_project(project_id: str):
         raise HTTPException(status_code=409, detail="Cancele o que está em andamento antes de apagar.")
     shutil.rmtree(project_dir(project_id), ignore_errors=True)
     return {"ok": True}
+
+
+# ------------------------------------------------------------------ créditos, biblioteca do canal, cotas, storyboard, fila e useapi.net
+
+@app.get("/api/ai/quota")
+def ai_quota_route():
+    """Quanto cada IA e cada banco de mídia foi usado hoje, e o que está pausado por limite."""
+    return quota_tracker.snapshot(ai_providers.blocked_snapshot())
+
+
+@app.get("/api/projects/{project_id}/credits")
+def project_credits_route(project_id: str):
+    """Créditos e licenças da mídia que o vídeo usa, com o texto pronto para a descrição do YouTube."""
+    report = credits.build(project_id)
+    return {**report, "text": credits.to_text(report)}
+
+
+@app.get("/api/projects/{project_id}/credits.txt")
+def project_credits_txt_route(project_id: str):
+    report = credits.build(project_id)
+    text = credits.to_text(report)
+    if report["warnings"]:
+        text += "\n\n--- Conferir antes de publicar ---\n" + "\n".join(f"- {w}" for w in report["warnings"])
+    return PlainTextResponse(text + "\n", headers={"Content-Disposition": 'attachment; filename="creditos.txt"'})
+
+
+# ----- biblioteca do canal
+
+class LibraryKeywordsBody(BaseModel):
+    keywords: list[str]
+
+
+@app.get("/api/channel-library")
+def channel_library_list(q: str = "", type: str = ""):
+    return channel_library.list_items(q, type)
+
+
+@app.delete("/api/channel-library/{item_id}")
+def channel_library_delete(item_id: str):
+    if not channel_library.delete(item_id):
+        raise HTTPException(status_code=404, detail="Item não encontrado na biblioteca.")
+    return {"ok": True}
+
+
+@app.patch("/api/channel-library/{item_id}")
+def channel_library_keywords(item_id: str, body: LibraryKeywordsBody):
+    entry = channel_library.update_keywords(item_id, body.keywords)
+    if not entry:
+        raise HTTPException(status_code=404, detail="Item não encontrado na biblioteca.")
+    return entry
+
+
+@app.get("/api/channel-library/{item_id}/file")
+def channel_library_file(item_id: str):
+    path = channel_library.file_path(item_id)
+    if not path:
+        raise HTTPException(status_code=404, detail="Arquivo não encontrado.")
+    return FileResponse(path)
+
+
+@app.get("/api/channel-library/{item_id}/thumb")
+def channel_library_thumb(item_id: str):
+    path = channel_library.file_path(item_id, thumb=True) or channel_library.file_path(item_id)
+    if not path:
+        raise HTTPException(status_code=404, detail="Miniatura não encontrada.")
+    return FileResponse(path)
+
+
+@app.post("/api/projects/{project_id}/library-save")
+def project_library_save(project_id: str):
+    """Guarda na biblioteca do canal a mídia de todas as cenas já montadas."""
+    state = read_state(project_id)
+    saved = channel_library.save_project(project_id, state)
+    if not saved:
+        raise HTTPException(status_code=400, detail="Nenhuma cena tem arquivo montado ainda. Monte o vídeo primeiro.")
+    return {"ok": True, "saved": saved}
+
+
+# ----- storyboard
+
+class LockBody(BaseModel):
+    locked: bool
+
+
+class RedoWeakBody(BaseModel):
+    threshold: int | None = None
+
+
+def _option_summary(index: int, option: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "index": index, "thumbnail": option.get("thumbnail"), "provider": option.get("provider"), "media_type": option.get("media_type"),
+        "score": option.get("media_match_score"), "reason": option.get("media_match_reason") or "",
+        "status": option.get("media_match_status"), "defect": option.get("media_defect"), "preview_only": bool(option.get("preview_only")),
+        "from_library": bool(option.get("from_library")), "license": credits.classify(option),
+        "title": option.get("title") or "", "source_url": option.get("source_url") or "",
+    }
+
+
+@app.get("/api/projects/{project_id}/storyboard")
+def project_storyboard(project_id: str, threshold: int | None = None):
+    state = read_state(project_id)
+    limit = int(threshold if threshold is not None else state["settings"].get("ai_min_score", 70))
+    rows, weak = [], 0
+    for number, scene in enumerate(sorted(state.get("scenes", []), key=lambda s: float(s.get("start") or 0)), 1):
+        options = scene.get("options") or []
+        try:
+            selected = int(scene.get("selected", 0))
+        except (TypeError, ValueError):
+            selected = 0
+        chosen = options[selected] if 0 <= selected < len(options) and not options[selected].get("preview_only") else None
+        score = chosen.get("media_match_score") if chosen else None
+        if chosen is None:
+            level = "sem_midia"
+        elif score is not None and score < limit and not chosen.get("from_library"):
+            level = "fraca"
+        else:
+            level = "ok"
+        if level != "ok" and not scene.get("locked"):
+            weak += 1
+        rows.append({
+            "id": scene["id"], "number": number, "start": scene.get("start"), "end": scene.get("end"), "text": scene.get("text", ""),
+            "locked": bool(scene.get("locked")), "level": level, "selected": selected if chosen else -1,
+            "score": score, "reason": (chosen or {}).get("media_match_reason") or "", "plan": (scene.get("ai_plan") or {}).get("descricao", ""),
+            "prompt_image": scene.get("prompt_image", ""), "options": [_option_summary(i, o) for i, o in enumerate(options[:10])],
+            "youtube_pending": bool(youtube_director.pending_suggestion(scene)),
+        })
+    return {"scenes": rows, "threshold": limit, "weak": weak, "status": state.get("status")}
+
+
+@app.post("/api/projects/{project_id}/scenes/{scene_id}/lock")
+def lock_scene(project_id: str, scene_id: str, body: LockBody):
+    def fn(s: dict[str, Any]) -> None:
+        _find_scene(s, scene_id)["locked"] = bool(body.locked)
+        s["scenes_rev"] = int(s.get("scenes_rev", 0)) + 1
+    patch_state(project_id, fn)
+    return {"ok": True, "locked": body.locked}
+
+
+@app.post("/api/projects/{project_id}/redo-weak")
+def redo_weak_scenes(project_id: str, body: RedoWeakBody, background_tasks: BackgroundTasks):
+    """Refaz a busca só das cenas sem mídia ou com nota baixa. Cenas travadas ficam como estão."""
+    state = read_state(project_id)
+    if project_id in ACTIVE_JOBS or state.get("status") in ("searching", "rendering", "queued_render"):
+        raise HTTPException(status_code=409, detail="O robô já está trabalhando neste projeto.")
+    board = project_storyboard(project_id, body.threshold)
+    ids = {r["id"] for r in board["scenes"] if r["level"] != "ok" and not r["locked"]}
+    if not ids:
+        raise HTTPException(status_code=400, detail="Nenhuma cena fraca para refazer (as travadas são ignoradas).")
+    patch_state(project_id, lambda s: s.update({"status": "searching", "message": f"Refazendo a busca de {len(ids)} cenas fracas..."}))
+    background_tasks.add_task(analyze_empty_scenes, project_id, ids)
+    return {"ok": True, "count": len(ids)}
+
+
+# ----- fila de projetos
+
+class AutoQueueBody(BaseModel):
+    project_ids: list[str]
+    render: bool = False
+
+
+class AutoQueueCancelBody(BaseModel):
+    project_id: str
+
+
+@app.get("/api/auto-queue")
+def auto_queue_status():
+    return auto_queue.snapshot()
+
+
+@app.post("/api/auto-queue")
+def auto_queue_add(body: AutoQueueBody):
+    ids: list[str] = []
+    for candidate in body.project_ids:
+        try:
+            read_state(candidate)
+            ids.append(candidate)
+        except HTTPException:
+            continue
+    if not ids:
+        raise HTTPException(status_code=400, detail="Escolha pelo menos um projeto existente.")
+    auto_queue.add(ids, body.render)
+    return auto_queue.snapshot()
+
+
+@app.post("/api/auto-queue/cancel")
+def auto_queue_cancel(body: AutoQueueCancelBody):
+    return {"ok": auto_queue.cancel(body.project_id)}
+
+
+@app.post("/api/auto-queue/clear")
+def auto_queue_clear():
+    return {"removed": auto_queue.clear_finished()}
+
+
+@app.post("/api/auto-queue/pause")
+def auto_queue_pause(body: LockBody):
+    auto_queue.set_paused(body.locked)  # reaproveita o corpo {locked: bool}: true = pausar
+    return auto_queue.snapshot()
+
+
+# ----- useapi.net (Google Flow API de terceiros)
+
+class UseapiConfigBody(BaseModel):
+    ativo: bool = False
+    email: str = ""
+    image_model: str = useapi_client.DEFAULT_IMAGE_MODEL
+    video_model: str = useapi_client.DEFAULT_VIDEO_MODEL
+
+
+def _useapi_config() -> dict[str, Any]:
+    cfg = project_config.load_system_config().get("useapi", {}) or {}
+    return {"ativo": bool(cfg.get("ativo")), "email": cfg.get("email", ""),
+            "image_model": useapi_client.image_model(), "video_model": useapi_client.video_model(),
+            "has_token": useapi_client.has_token(), "ultimo_status": cfg.get("ultimo_status", ""),
+            "image_models": list(useapi_client.IMAGE_MODELS), "video_models": list(useapi_client.VIDEO_MODELS)}
+
+
+@app.get("/api/useapi/config")
+def useapi_get_config():
+    return _useapi_config()
+
+
+@app.post("/api/useapi/config")
+def useapi_save_config(body: UseapiConfigBody):
+    image_model = body.image_model if body.image_model in useapi_client.IMAGE_MODELS else useapi_client.DEFAULT_IMAGE_MODEL
+    video_model = body.video_model if body.video_model in useapi_client.VIDEO_MODELS else useapi_client.DEFAULT_VIDEO_MODEL
+    project_config.update_system_config({"useapi": {"ativo": body.ativo, "email": body.email.strip()[:120],
+                                                    "image_model": image_model, "video_model": video_model}})
+    return _useapi_config()
+
+
+@app.get("/api/useapi/status")
+def useapi_status():
+    """Diagnóstico em etapas: ativado, token, token válido e conta do Google Flow conectada."""
+    cfg = _useapi_config()
+    steps: list[dict[str, Any]] = []
+    out: dict[str, Any] = {"etapas": steps, "contas": [], "ultimo_status": ""}
+
+    def step(ok: bool, title: str, help_text: str = "") -> bool:
+        steps.append({"ok": ok, "titulo": title, "ajuda": "" if ok else help_text})
+        return ok
+
+    step(cfg["ativo"], "useapi.net ativado no app", "Ligue 'Usar useapi.net' e salve. Com ele ligado, o Flow Agent fica em segundo plano.")
+    if not step(cfg["has_token"], "Token do useapi.net configurado", "Crie a conta em useapi.net, copie o token e cole em Chaves de API → useapi.net."):
+        return out
+    try:
+        accounts = useapi_client.accounts()
+    except RuntimeError as exc:
+        out["ultimo_status"] = str(exc)[:200]
+        step(False, "Token aceito pelo useapi.net", str(exc)[:240])
+        return out
+    step(True, "Token aceito pelo useapi.net")
+    out["contas"] = [str(useapi_client._find(a, "email") or "?") for a in accounts]
+    step(bool(accounts), f"Conta do Google Flow conectada ({len(accounts)})",
+         "No painel do useapi.net, conecte sua conta do Google Flow (o login é feito lá, em cerca de 1 minuto).")
+    out["ultimo_status"] = "pronto" if accounts else "sem conta"
+    try:
+        project_config.update_system_config({"useapi": {"ultimo_status": out["ultimo_status"]}})
+    except Exception:
+        pass
+    return out
+
+
+@app.on_event("startup")
+def _resume_auto_queue() -> None:
+    auto_queue.configure(analyze=analyze_project, render=queue_project_render, status=read_state)
+    if auto_queue.recover() or any(i["status"] == "pending" for i in auto_queue.snapshot()["items"]):
+        auto_queue.start()

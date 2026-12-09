@@ -14,8 +14,11 @@ from typing import Any
 
 import ai_director
 import ai_providers
+import channel_library
 import flow
 import flow_agent_client
+import useapi_client
+import media_quality
 import providers
 import youtube_director
 from scenes import assign_media_targets
@@ -23,7 +26,9 @@ from store import Tracker, ffmpeg_path, patch_state, probe_media, project_dir, r
 
 MISSING_ACTIONS = ("prompt", "best", "flow_image", "flow_video")
 BEST_FLOOR = 40  # em "usar a melhor disponível", nunca aceita nota abaixo disto
-ARCHIVE_SOURCES = ("wikimedia_image", "wikimedia_video", "openverse_image", "prelinger_video")
+ARCHIVE_SOURCES = ("wikimedia_image", "wikimedia_video", "openverse_image", "prelinger_video",
+                   "nasa_image", "nasa_video", "loc_image", "smithsonian_image")
+LIBRARY_SKIP_SCORE = 85  # a biblioteca do canal cobre a cena tão bem que nem precisa consultar os bancos
 
 
 def _env_int(name: str, default: int, lo: int, hi: int) -> int:
@@ -103,10 +108,13 @@ def _search(scene: dict[str, Any], queries: list[str], settings: dict[str, Any],
     return list(unique.values()), messages
 
 
-def shortlist(options: list[dict[str, Any]], target: str | None, used: set, limit: int) -> list[dict[str, Any]]:
-    """Candidatos que vão para a IA: sem repetidos, tipo desejado primeiro e fontes variadas."""
-    pool = [o for o in options if not o.get("preview_only") and _key(o) not in used]
-    pool.sort(key=lambda o: (not o.get("from_archive_query"), o.get("media_type") != target, -float(o.get("rank") or 0)))
+def shortlist(options: list[dict[str, Any]], target: str | None, used: set, limit: int,
+              avoid: set | frozenset = frozenset()) -> list[dict[str, Any]]:
+    """Candidatos que vão para a IA: sem repetidos, tipo desejado primeiro e fontes variadas.
+
+    `avoid` = mídia usada em vídeos recentes: não é proibida, mas fica no fim da fila."""
+    pool = [o for o in options if not o.get("preview_only") and not o.get("from_library") and _key(o) not in used]
+    pool.sort(key=lambda o: (not o.get("from_archive_query"), o.get("media_type") != target, _key(o) in avoid, -float(o.get("rank") or 0)))
     picked: list[dict[str, Any]] = []
     per_source: dict[str, int] = {}
     for cap in (2, 99):
@@ -122,22 +130,60 @@ def _order(option: dict[str, Any], target: str | None) -> float:
     return float(option.get("media_match_score") or 0) + (6 if option.get("media_type") == target else 0) + float(option.get("rank") or 0) * 0.3
 
 
+def _library_hits(work: dict[str, Any], pid: str, used: set, avoid: set) -> list[dict[str, Any]]:
+    """Mídia já aprovada em vídeos anteriores do canal que combina com a cena (copiada para o projeto)."""
+    plan = work["plan"]
+    try:
+        entries = channel_library.search(plan["consultas"], plan.get("descricao", ""), work["scene"].get("target_media_type"),
+                                         limit=2, avoid=avoid)
+    except Exception:
+        return []
+    hits: list[dict[str, Any]] = []
+    for entry in entries:
+        if (str(entry.get("provider")), str(entry.get("source_id"))) in used:
+            continue
+        try:
+            hits.append(channel_library.to_option(pid, entry))
+        except OSError:
+            continue
+    return hits
+
+
 def curate(scenes: list[dict[str, Any]], settings: dict[str, Any], bible: dict[str, Any], pid: str,
-           counts: dict[str, int], used: set, T: Tracker | None = None) -> list[dict[str, Any]]:
+           counts: dict[str, int], used: set, T: Tracker | None = None, avoid: set | None = None) -> list[dict[str, Any]]:
     """Busca e confere um pequeno grupo de cenas. Devolve, por cena, os campos a gravar."""
     check = T.check if T else None
+    avoid = avoid or set()
+    use_library = bool(settings.get("use_library", True))
+    quality_filter = bool(settings.get("quality_filter", True))
     verify = bool(settings.get("ai_director", True)) and ai_providers.available()
     threshold = int(settings.get("ai_min_score", 70))
     per_scene = _env_int("AI_CANDIDATES", 6, 2, 12)
     work = [{"scene": s, "plan": s["ai_plan"], "usage": {}, "all": [], "messages": [], "checked": 0,
              "error": "", "model": "", "evaluated": [], "retry": []} for s in scenes]
 
+    def filtered(found: list[dict[str, Any]], notes: list[str]) -> list[dict[str, Any]]:
+        if not quality_filter:
+            return found
+        kept, dropped = media_quality.prefilter(found, settings)
+        if dropped:
+            why = sorted({r for d in dropped for r in d.get("quality_reasons", [])})
+            notes.append(f"Filtro de qualidade: {len(dropped)} mídia(s) descartada(s) ({'; '.join(why)[:140]}).")
+        return kept
+
     def first(w: dict[str, Any]) -> None:
-        w["all"], w["messages"] = _search(w["scene"], w["plan"]["consultas"][:2], settings, counts, pid, w["usage"],
-                                          w["plan"].get("consulta_arquivo", ""))
+        hits = _library_hits(w, pid, used, avoid) if use_library else []
+        w["library_hits"] = len(hits)
+        if hits and hits[0].get("library_score", 0) >= LIBRARY_SKIP_SCORE:
+            w["all"], w["messages"] = hits, []
+            return
+        found, notes = _search(w["scene"], w["plan"]["consultas"][:2], settings, counts, pid, w["usage"],
+                               w["plan"].get("consulta_arquivo", ""))
+        w["all"], w["messages"] = hits + filtered(found, notes), notes
 
     def second(w: dict[str, Any]) -> None:
         found, notes = _search(w["scene"], w["retry"], settings, counts, pid, w["usage"])
+        found = filtered(found, notes)
         known = {_key(o) for o in w["all"]}
         w["new"] = [o for o in found if _key(o) not in known]
         w["all"] += w["new"]
@@ -161,10 +207,10 @@ def curate(scenes: list[dict[str, Any]], settings: dict[str, Any], bible: dict[s
     with ThreadPoolExecutor(max_workers=max(1, len(work))) as pool:
         list(pool.map(first, work))
     for w in work:
-        w["evaluated"] = shortlist(w["all"], w["scene"].get("target_media_type"), used, per_scene)
+        w["evaluated"] = shortlist(w["all"], w["scene"].get("target_media_type"), used, per_scene, avoid)
 
     def good(w: dict[str, Any]) -> list[dict[str, Any]]:
-        return [o for o in w["all"] if (o.get("media_match_score") or 0) >= threshold and o.get("relevance_verified")]
+        return [o for o in w["all"] if o.get("relevance_verified") and (o.get("from_library") or (o.get("media_match_score") or 0) >= threshold)]
 
     if verify:
         evaluate([(w, w["evaluated"]) for w in work])
@@ -179,7 +225,7 @@ def curate(scenes: list[dict[str, Any]], settings: dict[str, Any], bible: dict[s
         if retrying:
             with ThreadPoolExecutor(max_workers=len(retrying)) as pool:
                 list(pool.map(second, retrying))
-            evaluate([(w, shortlist(w["new"], w["scene"].get("target_media_type"), used, per_scene)) for w in retrying])
+            evaluate([(w, shortlist(w["new"], w["scene"].get("target_media_type"), used, per_scene, avoid)) for w in retrying])
     else:
         for w in work:
             if not w["all"] and w["plan"]["consultas"][2:]:
@@ -193,8 +239,8 @@ def curate(scenes: list[dict[str, Any]], settings: dict[str, Any], bible: dict[s
         judged = [o for o in w["all"] if o.get("relevance_verified")]
         manual = [o for o in w["all"] if o.get("preview_only")][:3]
         best_used = False
-        if verify and w["checked"]:
-            approved = sorted(good(w), key=lambda o: (_key(o) in used, -_order(o, target)))
+        if verify and (w["checked"] or w.get("library_hits")):
+            approved = sorted(good(w), key=lambda o: (_key(o) in used, _key(o) in avoid, -_order(o, target)))
             rejected = sorted((o for o in judged if o not in approved), key=lambda o: -_order(o, target))
             for o in approved:
                 o["media_match_status"] = "approved"
@@ -212,7 +258,8 @@ def curate(scenes: list[dict[str, Any]], settings: dict[str, Any], bible: dict[s
                       "rejected": len(rejected), "threshold": threshold, "model": w["model"]}
         else:
             ready = [o for o in w["all"] if not o.get("preview_only")]
-            ready.sort(key=lambda o: (not o.get("from_archive_query"), o.get("media_type") != target, _key(o) in used, -float(o.get("rank") or 0)))
+            ready.sort(key=lambda o: (not o.get("from_library"), not o.get("from_archive_query"), o.get("media_type") != target,
+                                      _key(o) in used, _key(o) in avoid, -float(o.get("rank") or 0)))
             options = keep + ready[:12] + manual
             usable = keep + ready
             report = {"status": "unavailable" if verify else "skipped", "checked": 0, "accepted": len(ready),
@@ -241,6 +288,10 @@ def has_media(scene: dict[str, Any]) -> bool:
 
 def auto_engine() -> tuple[bool, str]:
     """A geração automática só usa a API paga do Google se o dono liberar explicitamente."""
+    if useapi_client.enabled():
+        if useapi_client.has_token():
+            return True, "useapi.net"
+        return False, flow.readiness_error()
     if flow_agent_client.enabled():
         if flow_agent_client.health(use_cache=False) is not None:
             return True, "Flow Agent"
@@ -258,6 +309,7 @@ def generate_for_scene(pid: str, scene_id: str, kind: str) -> dict[str, Any]:
     if len(prompt) < 5:
         plan = ai_director.local_plan(scene.get("text", ""), state["settings"].get("search_lang", "auto"))
         prompt = plan["prompt_video" if kind == "video" else "prompt_imagem"]
+    prompt = ai_director.apply_identity(prompt, state["settings"], state.get("ai_bible"))
     uploads = project_dir(pid) / "uploads"
     uploads.mkdir(exist_ok=True)
     dest = uploads / f"ia_{uuid.uuid4().hex[:8]}"
@@ -324,7 +376,8 @@ def generate_missing(pid: str, kind: str, T: Tracker, limit: int, keep_suggested
 def run(pid: str, T: Tracker, only_ids: set[str] | None = None) -> dict[str, Any]:
     state = read_state(pid)
     settings, scenes = state["settings"], state["scenes"]
-    targets = [s for s in scenes if only_ids is None or s["id"] in only_ids]
+    # Cena travada (cadeado no storyboard) só é refeita se você pedir exatamente por ela.
+    targets = [s for s in scenes if (s["id"] in only_ids if only_ids is not None else not s.get("locked"))]
 
     bible = state.get("ai_bible") if only_ids else None
     if not bible and ai_providers.available():
@@ -344,6 +397,8 @@ def run(pid: str, T: Tracker, only_ids: set[str] | None = None) -> dict[str, Any
         progress=lambda done, total: T.update(stage="search", detail=f"Planejando cenas: {done} de {total}", message=f"IA planejando cenas: {done} de {total}"),
     )
     for scene, plan in zip(targets, plans):
+        for key in ("prompt_imagem", "prompt_video"):  # estilo e personagem fixos em todas as cenas geradas
+            plan[key] = ai_director.apply_identity(plan.get(key, ""), settings, bible)
         scene.update(_plan_fields(plan))
     assign_media_targets(scenes, settings.get("video_percent", 50))
     fields = {s["id"]: {**_plan_fields(s["ai_plan"]), "target_media_type": s["target_media_type"]} for s in targets}
@@ -361,11 +416,20 @@ def run(pid: str, T: Tracker, only_ids: set[str] | None = None) -> dict[str, Any
             if s["id"] not in target_ids and 0 <= int(s.get("selected", 0)) < len(s.get("options") or [])}
     size = _env_int("AI_JUDGE_SCENES", 3, 1, 6)
     seen_messages: set[str] = set()
-    totals = {"approved": 0, "unverified": 0, "gaps": 0}
+    totals = {"approved": 0, "unverified": 0, "gaps": 0, "library": 0}
+    avoid: set = set()
+    if settings.get("anti_repeat", True):
+        try:
+            avoid = channel_library.recent_keys(int(settings.get("anti_repeat_videos", 5)), exclude_pid=pid)
+        except Exception:
+            avoid = set()
     for start in range(0, len(targets), size):
         T.check()
-        for res in curate(targets[start:start + size], settings, bible, pid, counts, used, T):
+        for res in curate(targets[start:start + size], settings, bible, pid, counts, used, T, avoid):
             report = res["media_verification"]
+            chosen = res["options"][res["selected"]] if 0 <= res["selected"] < len(res["options"]) else {}
+            if chosen.get("from_library"):
+                totals["library"] += 1
             if res["status"] != "found":
                 totals["gaps"] += 1
             elif report["status"] == "verified":
@@ -402,7 +466,8 @@ def run(pid: str, T: Tracker, only_ids: set[str] | None = None) -> dict[str, Any
     current = read_state(pid)["scenes"]
     totals["gaps"] = sum(1 for s in current if s["id"] in target_ids and not has_media(s))
     T.log(
-        f"Resumo: {totals['approved']} cenas aprovadas pela IA, {totals['unverified']} sem conferência, "
+        f"Resumo: {totals['approved']} cenas aprovadas pela IA, {totals['library']} reaproveitadas da biblioteca do canal, "
+        f"{totals['unverified']} sem conferência, "
         f"{totals['youtube_imported']} importadas do YouTube (Creative Commons), "
         f"{totals['youtube_suggested']} com trecho do YouTube para você confirmar, "
         f"{totals['generated']} geradas no Flow, {totals['gaps']} sem mídia.",

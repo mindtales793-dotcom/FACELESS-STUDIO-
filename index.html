@@ -20,6 +20,7 @@
         <button class="nav-item" data-view="groq"><i data-ic="mic"></i><span>Transcrição Groq</span></button>
         <button class="nav-item" data-view="skills-video"><i data-ic="film"></i><span>Estilos de Vídeo (Skills)</span></button>
         <button class="nav-item" data-view="media-library"><i data-ic="image"></i><span>Biblioteca de Mídia</span></button>
+        <button class="nav-item" data-view="channel-library"><i data-ic="box"></i><span>Biblioteca do canal</span></button>
         <button class="nav-item" data-view="flow"><i data-ic="spark"></i><span>Flow AI</span></button>
         <button class="nav-item" data-view="keys"><i data-ic="sliders"></i><span>Chaves de API</span></button>
       </nav>
@@ -53,6 +54,17 @@
           <div><div class="eyebrow">BIBLIOTECA</div><h1>Seus projetos</h1><p>Abra um projeto para ver o que o robô fez, revisar as cenas, baixar o MP4 ou exportar para o CapCut.</p></div>
           <button class="btn ghost" id="refreshProjects"><i data-ic="refresh"></i> Atualizar</button>
         </header>
+        <div class="card" id="queueCard" style="margin-bottom:16px">
+          <div class="card-title"><div><h3><i data-ic="list"></i> Fila de projetos (processar vários, até de madrugada)</h3><p>Marque os projetos, adicione à fila e deixe o app buscar a mídia de um depois do outro. A fila continua sozinha se o app for reiniciado.</p></div><span class="pill off" id="queuePill">fila vazia</span></div>
+          <div id="queuePick" class="queue-pick"></div>
+          <div class="row" style="gap:10px;align-items:center;margin-top:10px;flex-wrap:wrap">
+            <label class="switch" id="queueRenderSw"><input type="checkbox" id="queueRender"><span class="sw"></span><div><b>Montar o vídeo ao terminar a busca</b><small>Sem isso, o projeto fica pronto para você revisar.</small></div></label>
+            <button class="btn primary small" id="queueAddBtn"><i data-ic="send"></i> Adicionar marcados à fila</button>
+            <button class="btn ghost small" id="queuePauseBtn">Pausar fila</button>
+            <button class="btn ghost small" id="queueClearBtn">Limpar concluídos</button>
+          </div>
+          <div id="queueList" style="margin-top:12px"></div>
+        </div>
         <div class="project-grid" id="projectList"></div>
       </section>
 
@@ -89,11 +101,28 @@
 
         <div class="section-head" id="sceneHead" hidden>
           <div><h2>Cenas</h2><p id="sceneHint">Escolha a mídia de cada cena. Você pode buscar de novo, enviar um arquivo seu ou gerar com IA.</p></div>
-          <div class="scene-tools"><button class="btn ghost small" id="autoPickBtn"><i data-ic="spark"></i> Escolha automática</button><button class="btn ghost small" id="researchAllBtn"><i data-ic="search"></i> Buscar tudo de novo</button><button class="btn ghost small" id="researchEmptyBtn"><i data-ic="search"></i> Buscar apenas as que faltam</button><button class="btn primary small" id="autoMediaBtn"><i data-ic="bot"></i> Robô faz tudo (busca + escolhe + monta)</button></div>
+          <div class="scene-tools"><button class="btn ghost small" id="autoPickBtn"><i data-ic="spark"></i> Escolha automática</button><button class="btn ghost small" id="researchAllBtn"><i data-ic="search"></i> Buscar tudo de novo</button><button class="btn ghost small" id="storyboardBtn"><i data-ic="film"></i> Storyboard</button><button class="btn ghost small" id="researchEmptyBtn"><i data-ic="search"></i> Buscar apenas as que faltam</button><button class="btn primary small" id="autoMediaBtn"><i data-ic="bot"></i> Robô faz tudo (busca + escolhe + monta)</button></div>
         </div>
+        <div class="card" id="storyboardPanel" hidden></div>
         <div class="scene-grid" id="sceneGrid"></div>
 
         </section>
+
+      <!-- ============================================ BIBLIOTECA DO CANAL -->
+      <section id="viewChannelLibrary" class="view" hidden>
+        <header class="page-head">
+          <div><div class="eyebrow">REAPROVEITAMENTO</div><h1>Biblioteca do canal</h1><p>Toda mídia que entrou em um vídeo montado fica guardada aqui, com as palavras-chave da cena e a licença de origem. Nos próximos vídeos, a busca olha esta biblioteca antes dos bancos.</p></div>
+          <button class="btn ghost" id="libRefresh"><i data-ic="refresh"></i> Atualizar</button>
+        </header>
+        <div class="card">
+          <div class="row" style="gap:10px;flex-wrap:wrap;align-items:flex-end">
+            <label class="field" style="flex:1;min-width:220px"><span>Buscar por palavra-chave</span><input type="text" id="libQuery" placeholder="ex.: mar, pescador, tempestade"></label>
+            <label class="field"><span>Tipo</span><select id="libType"><option value="">Todos</option><option value="video">Vídeos</option><option value="image">Imagens</option></select></label>
+            <span class="tiny" id="libInfo"></span>
+          </div>
+          <div class="lib-grid" id="libGrid" style="margin-top:14px"></div>
+        </div>
+      </section>
 
       <!-- ============================================ FLOW AI -->
       <section id="viewFlow" class="view" hidden>
@@ -335,6 +364,33 @@ Ancient biblical desert temple caravan under a star-filled night sky"></textarea
             </div>
             <div id="flowAgentStatusDetail" style="margin-top:8px;padding:10px;border:1px solid var(--line2);border-radius:8px;background:rgba(10,18,34,.4);font-size:12px;color:var(--muted);display:none"></div>
             <div class="note warn" style="margin-top:10px"><b>Como configurar:</b> 1) Baixe o <a href="https://github.com/kodelyx/flow-agent" target="_blank" rel="noopener">flow-agent</a>. 2) Instale a extensão do Chrome da pasta <code>flow-extension/</code>. 3) Na pasta do flow-agent, rode <code>python main.py server</code>. 4) Em outro terminal, rode <code>bin\flow.exe bridge</code>. 5) Abra o Google Flow no Chrome e faça login. 6) Cole a URL aqui (ex: <code>http://localhost:8001</code>), ative e clique em Testar conexão.</div>
+          </div>
+        </div>
+
+        <!-- Card useapi.net (Google Flow API de terceiros) -->
+        <div class="card" style="margin-top:14px">
+          <div class="card-title">
+            <div>
+              <h3><i data-ic="link"></i> useapi.net · Google Flow API <span class="chip warn">pago, terceiros</span></h3>
+              <p>Alternativa estável ao Flow Agent: gera imagem (Nano Banana) e vídeo (Veo 3.1 / Omni Flash) na SUA conta do Google Flow pela API do useapi.net, sem extensão do Chrome. Assinatura do useapi.net a partir de ~US$ 15/mês, além dos créditos do seu plano do Flow.</p>
+            </div>
+            <span class="pill off" id="useapiPill">○ Desativado</span>
+          </div>
+          <div class="stack">
+            <label class="switch" id="useapiSw"><input type="checkbox" id="useapiEnabled"><span class="sw"></span><div><b>Usar useapi.net para gerar mídia</b><small>Com ele ligado, passa na frente do Flow Agent e da Gemini API.</small></div></label>
+            <div class="grid2">
+              <label class="field"><span>E-mail da conta do Google Flow (opcional)</span><input type="text" id="useapiEmail" placeholder="vazio = primeira conta conectada"><small>Só preencha se tiver mais de uma conta no useapi.net.</small></label>
+              <div class="grid2">
+                <label class="field"><span>Modelo de imagem</span><select id="useapiImageModel"></select></label>
+                <label class="field"><span>Modelo de vídeo</span><select id="useapiVideoModel"></select></label>
+              </div>
+            </div>
+            <div class="row" style="gap:8px;align-items:center">
+              <button type="button" class="btn ghost small" id="useapiTestBtn"><i data-ic="link"></i> Salvar e testar</button>
+              <span class="tiny" id="useapiMsg">Não testado ainda</span>
+            </div>
+            <div id="useapiDetail" style="margin-top:8px;padding:10px;border:1px solid var(--line2);border-radius:8px;background:rgba(10,18,34,.4);font-size:12px;color:var(--muted);display:none"></div>
+            <div class="note warn" style="margin-top:10px"><b>Como configurar:</b> 1) Crie a conta em <a href="https://useapi.net/docs/api-google-flow-v1" target="_blank" rel="noopener">useapi.net</a> e assine. 2) No painel deles, conecte sua conta do Google Flow (o login é feito lá, cerca de 1 minuto). 3) Copie o token e cole em <b>Chaves de API → useapi.net</b>. 4) Volte aqui, ligue a opção e clique em Salvar e testar. O app pede 1 imagem por vez (o padrão do serviço seria 4) e usa os modelos mais baratos por padrão. Cada geração consome créditos do seu plano do Flow.</div>
           </div>
         </div>
 
@@ -1229,6 +1285,8 @@ O raio de luz cortando a escuridão"></textarea>
           </div>
         </header>
 
+        <div class="card" id="quotaCard" style="margin-bottom:18px"></div>
+
         <div class="note info" style="margin-bottom:18px">
           <b>Segurança e persistência:</b> As chaves são salvas no arquivo <code>.env</code> local do projeto e carregadas em tempo de execução. Chaves de exemplo como <code>sua_chave_...</code> são identificadas e não causam erros de autenticação nas buscas.
         </div>
@@ -1263,5 +1321,6 @@ O raio de luz cortando a escuridão"></textarea>
   <div class="toast" id="toast"></div>
   <div class="login" id="loginOverlay" hidden><form id="loginForm" class="login-card"><div class="brand-mark big"><span></span><span></span><span></span></div><div class="eyebrow">ÁREA PROTEGIDA</div><h2>Bem-vindo de volta</h2><p>Digite a senha de acesso definida no arquivo <code>.env</code> do servidor.</p><input type="password" id="loginPassword" placeholder="Senha de acesso" autocomplete="current-password" required /><button class="btn primary" type="submit">Entrar no estúdio</button><div class="form-error" id="loginError" hidden></div></form></div>
   <script src="/static/app.js"></script>
+  <script src="/static/extras.js"></script>
 </body>
 </html>

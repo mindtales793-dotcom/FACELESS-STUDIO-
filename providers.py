@@ -17,6 +17,7 @@ import requests
 from keys_mgr import is_active_key
 from scenes import translate_to_english
 from store import DATA_DIR
+import quota_tracker
 import storyblocks_mgr
 import youtube_mgr
 
@@ -42,6 +43,10 @@ SOURCES: list[dict[str, Any]] = [
     {"id": "unsplash_image", "provider": "Unsplash", "kind": "image", "env": "UNSPLASH_ACCESS_KEY", "blurb": "Fotos artísticas, exige atribuição", "link": "https://unsplash.com/developers"},
     {"id": "openverse_image", "provider": "Openverse", "kind": "image", "env": None, "blurb": "Obras abertas com licença Creative Commons", "link": "https://openverse.org/"},
     {"id": "wikimedia_image", "provider": "Wikimedia Commons", "kind": "image", "env": None, "blurb": "Fotos históricas e de domínio público", "link": "https://commons.wikimedia.org/"},
+    {"id": "nasa_image", "provider": "NASA", "kind": "image", "env": None, "blurb": "Fotos de espaço, ciência e tecnologia (em geral domínio público)", "link": "https://images.nasa.gov/"},
+    {"id": "nasa_video", "provider": "NASA", "kind": "video", "env": None, "blurb": "Vídeos de missões, lançamentos e ciência (em geral domínio público)", "link": "https://images.nasa.gov/"},
+    {"id": "loc_image", "provider": "Library of Congress", "kind": "image", "env": None, "blurb": "Fotos históricas dos EUA; só itens sem restrição de direitos", "link": "https://www.loc.gov/photos/"},
+    {"id": "smithsonian_image", "provider": "Smithsonian", "kind": "image", "env": "SMITHSONIAN_API_KEY", "blurb": "Museus e acervos científicos, só imagens CC0 (chave gratuita)", "link": "https://api.data.gov/signup/"},
 ]
 SOURCE_IDS = {s["id"] for s in SOURCES}
 
@@ -61,6 +66,9 @@ EXTERNAL_STOCK_SOURCES: list[dict[str, str]] = [
 def public_external_sources() -> list[dict[str, str]]:
     return [dict(source) for source in EXTERNAL_STOCK_SOURCES]
 
+
+# Acervos de nicho: aparecem na lista de fontes, mas só entram se o usuário marcar (evita gastar consultas à toa).
+OPT_IN_SOURCES = frozenset({"nasa_image", "nasa_video", "loc_image", "smithsonian_image"})
 
 def public_sources() -> list[dict[str, Any]]:
     out = []
@@ -376,6 +384,148 @@ def openverse_search(query: str, per: int, orientation: str = "landscape") -> li
     return options
 
 
+# ------------------------------------------------------------------ acervos públicos: NASA, Library of Congress, Smithsonian
+
+_HTTP_HEADERS = {"User-Agent": "FacelessCloudStudio/1.0 (media search tool)"}
+
+
+def _nasa_pick(urls: list[str], media_type: str) -> str:
+    """Escolhe o arquivo de tamanho útil na lista de arquivos de um item da NASA."""
+    if media_type == "video":
+        order = ("~large.mp4", "~medium.mp4", "~mobile.mp4", "~small.mp4", "~orig.mp4")
+    else:
+        order = ("~large.jpg", "~medium.jpg", "~orig.jpg", "~small.jpg")
+    lowered = {u.lower(): u for u in urls}
+    for suffix in order:
+        for low, original in lowered.items():
+            if low.endswith(suffix):
+                return original
+    return ""
+
+
+def nasa_search(query: str, media_type: str, per: int) -> list[dict[str, Any]]:
+    """Biblioteca de imagens e vídeos da NASA (sem chave). Em geral é domínio público."""
+    cache_key = f"nasa|{media_type}|{per}|{query.lower().strip()}"
+    cached = _cache_read(cache_key)
+    if cached is not None:
+        return cached
+    response = requests.get("https://images-api.nasa.gov/search", params={"q": query, "media_type": media_type, "page_size": max(per * 2, 4)},
+                            headers=_HTTP_HEADERS, timeout=30)
+    response.raise_for_status()
+    options: list[dict[str, Any]] = []
+    for item in (response.json().get("collection", {}) or {}).get("items", []):
+        if len(options) >= per:
+            break
+        data = (item.get("data") or [{}])[0]
+        nasa_id = data.get("nasa_id")
+        manifest = item.get("href")
+        if not nasa_id or not manifest:
+            continue
+        try:
+            files = requests.get(manifest, headers=_HTTP_HEADERS, timeout=20).json()
+        except Exception:
+            continue
+        download = _nasa_pick([str(u).replace("http://", "https://") for u in files if isinstance(u, str)], media_type)
+        if not download:
+            continue
+        thumb = next((l.get("href") for l in item.get("links", []) if l.get("render") == "image"), "") or download
+        options.append(_asset_option(
+            provider="NASA", media_type=media_type, asset_id=nasa_id, download_url=download,
+            thumbnail=str(thumb).replace("http://", "https://"), source_url=f"https://images.nasa.gov/details/{nasa_id}",
+            creator=data.get("secondary_creator") or data.get("center") or "NASA",
+            license_name="Domínio público (NASA) · confira restrições se houver pessoas reconhecíveis",
+            title=str(data.get("title") or "")[:140], description=str(data.get("description") or "")[:240],
+            tags=[str(k) for k in (data.get("keywords") or [])][:12],
+        ))
+    _cache_write(cache_key, options)
+    return options
+
+
+_LOC_FREE = ("no known restrictions", "no known copyright", "public domain", "no restrictions", "sem restrições")
+
+
+def loc_search(query: str, per: int) -> list[dict[str, Any]]:
+    """Fotos históricas da Library of Congress. Só entram itens cuja ficha diz que não há restrição de uso."""
+    cache_key = f"loc|{per}|{query.lower().strip()}"
+    cached = _cache_read(cache_key)
+    if cached is not None:
+        return cached
+    response = requests.get("https://www.loc.gov/photos/", params={"q": query, "fo": "json", "c": max(per * 3, 6)},
+                            headers=_HTTP_HEADERS, timeout=35)
+    response.raise_for_status()
+    options: list[dict[str, Any]] = []
+    for item in response.json().get("results", []):
+        if len(options) >= per:
+            break
+        rights = _loc_rights(item)
+        if not any(marker in rights.lower() for marker in _LOC_FREE):
+            continue
+        images = [u for u in (item.get("image_url") or []) if isinstance(u, str)]
+        if not images:
+            continue
+        download = images[-1].split("#")[0].replace("http://", "https://")
+        thumb = images[0].split("#")[0].replace("http://", "https://")
+        contributors = item.get("contributor") or item.get("contributor_names") or []
+        creator = ", ".join(contributors[:2]) if isinstance(contributors, list) and contributors else "Library of Congress"
+        options.append(_asset_option(
+            provider="Library of Congress", media_type="image", asset_id=str(item.get("id") or item.get("url", ""))[-80:],
+            download_url=download, thumbnail=thumb, source_url=str(item.get("url") or item.get("id") or ""),
+            creator=creator[:140], license_name="Sem restrições conhecidas de direitos autorais (Library of Congress)",
+            title=str(item.get("title") or "")[:140], description=_flat(item.get("description"))[:240],
+            tags=[str(x) for x in (item.get("subject") or [])][:12],
+        ))
+    _cache_write(cache_key, options)
+    return options
+
+
+def _flat(value: Any) -> str:
+    if isinstance(value, list):
+        return " ".join(str(x) for x in value if x)
+    return str(value or "")
+
+
+def _loc_rights(item: dict[str, Any]) -> str:
+    """Texto de direitos da ficha, que pode estar no item ou dentro de item["item"]."""
+    bits: list[str] = []
+    for holder in (item, item.get("item") or {}):
+        for field in ("rights", "rights_advisory", "rights_information"):
+            bits.append(_flat(holder.get(field)))
+    return " ".join(b for b in bits if b)
+
+
+def smithsonian_search(query: str, api_key: str, per: int) -> list[dict[str, Any]]:
+    """Smithsonian Open Access: só imagens CC0 (chave gratuita do api.data.gov)."""
+    cache_key = f"smithsonian|{per}|{query.lower().strip()}"
+    cached = _cache_read(cache_key)
+    if cached is not None:
+        return cached
+    response = requests.get("https://api.si.edu/openaccess/api/v1.0/search",
+                            params={"q": f'{query} AND online_media_type:"Images"', "api_key": api_key, "rows": max(per * 3, 6)},
+                            headers=_HTTP_HEADERS, timeout=35)
+    response.raise_for_status()
+    options: list[dict[str, Any]] = []
+    for row in (response.json().get("response", {}) or {}).get("rows", []):
+        if len(options) >= per:
+            break
+        content = row.get("content", {}) or {}
+        descriptive = content.get("descriptiveNonRepeating", {}) or {}
+        media = next((m for m in (descriptive.get("online_media", {}) or {}).get("media", [])
+                      if str((m.get("usage") or {}).get("access", "")).upper() == "CC0" and str(m.get("type", "")).lower().startswith("image")), None)
+        if not media or not media.get("content"):
+            continue
+        freetext = content.get("freetext", {}) or {}
+        creators = [str(x.get("content", "")) for x in freetext.get("name", []) if x.get("content")]
+        options.append(_asset_option(
+            provider="Smithsonian", media_type="image", asset_id=str(row.get("id") or descriptive.get("record_ID") or ""),
+            download_url=str(media["content"]).replace("http://", "https://"), thumbnail=str(media.get("thumbnail") or media["content"]).replace("http://", "https://"),
+            source_url=str(descriptive.get("record_link") or descriptive.get("guid") or ""),
+            creator=(creators[0] if creators else descriptive.get("data_source") or "Smithsonian")[:140],
+            license_name="CC0 (Smithsonian Open Access)", title=str((descriptive.get("title") or {}).get("content") or row.get("title") or "")[:140],
+        ))
+    _cache_write(cache_key, options)
+    return options
+
+
 def prelinger_search(query: str, per: int) -> list[dict[str, Any]]:
     """Busca filmes do Prelinger no Internet Archive e só aceita licenças reutilizáveis verificáveis."""
     cache_key = f"prelinger|{per}|{query.lower().strip()}"
@@ -656,6 +806,12 @@ def _library_source_call(source: str, query: str, stock_query: str, per: int, or
         return wikimedia_search(stock_query, "image", per, project_id=project_id), None
     if source == "wikimedia_video":
         return wikimedia_search(stock_query, "video", per, project_id=project_id), None
+    if source in ("nasa_image", "nasa_video"):
+        return nasa_search(stock_query, "video" if source.endswith("video") else "image", per), None
+    if source == "loc_image":
+        return loc_search(stock_query, per), None
+    if source == "smithsonian_image":
+        return smithsonian_search(stock_query, provider_key("SMITHSONIAN_API_KEY", "Smithsonian"), per), None
     return [], None
 
 
@@ -929,10 +1085,19 @@ def search_scene_assets(query: str, sources: list[str], source_counts: dict[str,
                 found_items.extend(wikimedia_search(q, "image", per, project_id=project_id))
             elif source == "wikimedia_video":
                 found_items.extend(wikimedia_search(q, "video", per, project_id=project_id))
+            elif source in ("nasa_image", "nasa_video"):
+                found_items.extend(nasa_search(q, "video" if source.endswith("video") else "image", per))
+            elif source == "loc_image":
+                found_items.extend(loc_search(q, per))
+            elif source == "smithsonian_image":
+                found_items.extend(smithsonian_search(q, provider_key("SMITHSONIAN_API_KEY", "Smithsonian"), per))
         except Exception as exc:  # uma fonte com problema não derruba a busca das outras
             message = str(exc)[:220]
             if message not in messages:
                 messages.append(message)
+            quota_tracker.record("banco", source, "limit" if "429" in message else "error")
+        else:
+            quota_tracker.record("banco", source, "ok")
         options.extend(found_items)
         _cache_set(source, q, found_items)
 

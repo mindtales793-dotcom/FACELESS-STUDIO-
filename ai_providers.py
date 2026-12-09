@@ -16,6 +16,7 @@ from typing import Any, Callable
 
 import requests
 
+import quota_tracker
 from keys_mgr import is_active_key
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -73,6 +74,11 @@ def models_for(provider: str, vision: bool) -> list[str]:
         # Trava de custo: somente o roteador gratuito ou modelos ":free".
         models = [m for m in models if m == "openrouter/free" or m.endswith(":free")] or [OPENROUTER_MODELS]
     return models
+
+
+def blocked_snapshot() -> dict[str, float]:
+    with _LOCK:
+        return dict(_BLOCKED)
 
 
 def reset_state() -> None:
@@ -213,6 +219,7 @@ def call_provider(provider: str, system: str, parts: list[dict[str, Any]], *, vi
                 response = _request(provider, model, key, system, parts, max_tokens)
             except requests.RequestException as exc:
                 errors.append(f"{model}: sem conexão ({type(exc).__name__})")
+                quota_tracker.record("ia", provider, "error", model)
                 _block(provider, slot, 60)
                 break
             status = response.status_code
@@ -223,6 +230,8 @@ def call_provider(provider: str, system: str, parts: list[dict[str, Any]], *, vi
                     continue
                 _block(provider, slot, 3600 if daily else 90)
                 errors.append(f"{model}: cota gratuita {'diária ' if daily else ''}atingida")
+                quota_tracker.record("ia", provider, "limit", model)
+                quota_tracker.note_event(f"{provider} · {model}: cota gratuita {'diária ' if daily else ''}atingida; o app passa para o próximo modelo/provedor.", "warn")
                 break
             if status in (500, 502, 503, 504) and attempt == 0:
                 _wait(3, check)
@@ -233,6 +242,7 @@ def call_provider(provider: str, system: str, parts: list[dict[str, Any]], *, vi
                 if not (video and status in (400, 403)):
                     _block(provider, slot, 1800 if status in (401, 402, 403, 404) else 60)
                 errors.append(f"{model}: HTTP {status}")
+                quota_tracker.record("ia", provider, "error", model)
                 break
             try:
                 data = parse_json(_answer_text(provider, response.json()))
@@ -243,6 +253,7 @@ def call_provider(provider: str, system: str, parts: list[dict[str, Any]], *, vi
                 if attempt == 0:
                     continue
                 break
+            quota_tracker.record("ia", provider, "ok", model)
             return data, model
     raise AIUnavailable(f"{provider}: " + "; ".join(errors[-3:]))
 
@@ -252,14 +263,18 @@ def ask(system: str, parts: list[dict[str, Any]], *, vision: bool = False, max_t
     """Percorre a cadeia de provedores. Devolve (json, provedor, modelo)."""
     images = sum(1 for p in parts if "image" in p)
     errors: list[str] = []
+    failed: str | None = None
     for provider in provider_order():
         if images > MAX_IMAGES[provider]:
             continue
         try:
             data, model = call_provider(provider, system, parts, vision=vision, max_tokens=max_tokens, check=check)
+            if failed:
+                quota_tracker.note_event(f"{failed} não respondeu; usando {provider} ({model}).", "warn")
             return data, provider, model
         except AIUnavailable as exc:
             errors.append(str(exc))
+            failed = failed or provider
     raise AIUnavailable(" | ".join(errors) or "Nenhuma chave de IA gratuita configurada (GEMINI_API_KEY, GROQ_API_KEY ou OPENROUTER_API_KEY).")
 
 

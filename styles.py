@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from store import PREVIEW_DIR, BASE_DIR, ffmpeg_path
+import framing
 
 FONTS_DIR = BASE_DIR / "static" / "fonts"
 
@@ -762,8 +763,13 @@ def effects_filters(style: dict[str, Any], w: int, h: int) -> list[str]:
 
 
 def segment_filter(style: dict[str, Any], w: int, h: int, fps: int, frames: int, index: int, *,
-                   is_image: bool, first: bool, last: bool, ratio: str) -> tuple[str, bool]:
-    """Monta o filtro de um clipe. Retorna (filtro, imagem_precisa_de_loop)."""
+                   is_image: bool, first: bool, last: bool, ratio: str,
+                   focus: tuple[float, float] | None = None) -> tuple[str, bool]:
+    """Monta o filtro de um clipe. Retorna (filtro, imagem_precisa_de_loop).
+
+    `focus` = (x, y) de 0 a 1 do assunto principal: o recorte para o formato do vídeo é centrado nele.
+    """
+    place = framing.crop_expr(focus)
     motion = style.get("motion", "none")
     if motion == "alternate":
         motion = "zoom_in" if index % 2 == 0 else "zoom_out"
@@ -773,11 +779,11 @@ def segment_filter(style: dict[str, Any], w: int, h: int, fps: int, frames: int,
     needs_loop = True
     if is_image and motion in MOTIONS and motion != "none":
         needs_loop = False
-        chain.append(f"scale={w * 2}:{h * 2}:force_original_aspect_ratio=increase,crop={w * 2}:{h * 2}")
+        chain.append(f"scale={w * 2}:{h * 2}:force_original_aspect_ratio=increase,crop={w * 2}:{h * 2}{place}")
         z, x, y = _motion_zoompan(motion, strength, frames, index, w, h)
         chain.append(f"zoompan=z='{z}':x='{x}':y='{y}':d={frames}:s={w}x{h}:fps={fps}")
     else:
-        chain.append(f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}")
+        chain.append(f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}{place}")
         if not is_image and style.get("motion_video"):
             chain += _video_motion_filters(motion, strength, dur, w, h, index)
         chain.append(f"fps={fps}")

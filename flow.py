@@ -23,6 +23,7 @@ from typing import Any, Callable
 import requests
 
 import flow_agent_client
+import useapi_client
 import flow_mcp_client
 from keys_mgr import is_active_key
 from store import DATA_DIR, BASE_DIR, now_iso
@@ -49,8 +50,17 @@ def _gemini_key() -> str:
     return (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
 
 
+def engine() -> str:
+    """Qual motor gera mídia agora: 'useapi' (useapi.net), 'flow_agent' (extensão do Chrome) ou 'gemini' (API paga)."""
+    if useapi_client.enabled():
+        return "useapi"
+    return "flow_agent" if flow_agent_client.enabled() else "gemini"
+
+
 def is_ready() -> bool:
-    """Há um motor pronto: o Flow Agent local ou a Gemini API com chave."""
+    """Há um motor pronto: useapi.net, Flow Agent local ou a Gemini API com chave."""
+    if useapi_client.enabled():
+        return useapi_client.has_token()
     if flow_agent_client.enabled():
         return flow_agent_client.health() is not None
     return is_active_key(_gemini_key())
@@ -58,6 +68,8 @@ def is_ready() -> bool:
 
 def readiness_error() -> str:
     """Mensagem que explica por que a geração ainda não está liberada."""
+    if useapi_client.enabled():
+        return "O useapi.net está ativado, mas falta o token. Cole o USEAPI_TOKEN em Chaves de API."
     if flow_agent_client.enabled():
         return (
             "O Flow Agent está ativado, mas o servidor não respondeu em "
@@ -90,6 +102,9 @@ def _explain(response: requests.Response, model: str) -> str:
 
 
 def list_models() -> list[dict[str, str]]:
+    if useapi_client.enabled():
+        return ([{"id": m, "title": f"{m} (useapi.net)", "kind": "image"} for m in useapi_client.IMAGE_MODELS]
+                + [{"id": m, "title": f"{m} (useapi.net)", "kind": "video"} for m in useapi_client.VIDEO_MODELS])
     if flow_agent_client.enabled():
         return [
             {"id": "narwhal", "title": "Nano Banana (Flow Agent)", "kind": "image"},
@@ -108,6 +123,8 @@ def list_models() -> list[dict[str, str]]:
 
 
 def generate_image(prompt: str, ratio: str, dest: Path, model: str | None = None, reference_image: str | None = None) -> Path:
+    if useapi_client.enabled():
+        return useapi_client.generate_image(prompt, ratio, dest, model=model, reference_image=reference_image)
     if flow_agent_client.enabled():
         return flow_agent_client.generate_image(prompt, ratio, dest, model=model, reference_image=reference_image)
     if reference_image:
@@ -133,6 +150,8 @@ def generate_image(prompt: str, ratio: str, dest: Path, model: str | None = None
 
 def generate_video(prompt: str, ratio: str, seconds: int, dest: Path, on_status: Callable[[str], None] | None = None,
                    cancel: Callable[[], bool] | None = None, timeout: int = 900, model: str | None = None) -> Path:
+    if useapi_client.enabled():
+        return useapi_client.generate_video(prompt, ratio, seconds, dest, model=model, on_status=on_status, timeout=timeout)
     if flow_agent_client.enabled():
         if on_status:
             on_status("Flow Agent gerando... isso pode levar alguns minutos.")
@@ -299,6 +318,8 @@ def blocks_from_srt(srt_text: str, max_blocks: int = 60) -> list[dict[str, Any]]
 
 def generate_image_with_ref(prompt: str, ratio: str, dest: Path, reference_image: str | None = None) -> Path:
     """Gera imagem via Nano Banana, opcionalmente com imagem de referência."""
+    if useapi_client.enabled():
+        return useapi_client.generate_image(prompt, ratio, dest, reference_image=reference_image)
     if flow_agent_client.enabled():
         return flow_agent_client.generate_image(prompt, ratio, dest, reference_image=reference_image)
     if reference_image:
@@ -343,7 +364,9 @@ def generate_block_video(prompt: str, ratio: str, seconds: int, dest: Path) -> P
 
 
 def upload_reference(file_path: str) -> str:
-    """Envia uma imagem de referência para o servidor do Flow Agent."""
+    """Envia uma imagem de referência para o motor ativo (useapi.net ou Flow Agent)."""
+    if useapi_client.enabled():
+        return useapi_client.upload_reference(file_path)
     return flow_agent_client.upload_reference(file_path)
 
 

@@ -114,7 +114,7 @@ function defaultCfg() {
   const t = S.catalog.templates[0];
   return {
     ratio: t.ratio, quality: '720p', sources, media_pref: 'mixed', video_percent: 50, max_video_seconds: 10,
-    semantic_scene_grouping: true, stock_only: true, ai_director: true, ai_min_score: 70, missing_action: 'prompt', max_generations: 10, youtube_mode: 'suggest', per_source: 3, max_search_requests: 12, pacing: t.pacing, search_lang: 'auto', query_extra: '',
+    semantic_scene_grouping: true, stock_only: true, ai_director: true, ai_min_score: 70, missing_action: 'prompt', max_generations: 10, youtube_mode: 'suggest', use_library: true, anti_repeat: true, anti_repeat_videos: 5, quality_filter: true, visual_style: '', visual_character: '', per_source: 3, max_search_requests: 12, pacing: t.pacing, search_lang: 'auto', query_extra: '',
     template: t.id, style: {}, autopilot: false, auto_capcut: false,
     audio: { music_id: null, music_volume: t.audio.music_volume, narration_volume: 1, ducking: true, duck_level: 'medium', fade_in: 2, fade_out: 3, loop: true, normalize: false },
   };
@@ -305,6 +305,11 @@ const PANES = {
         <label class="field"><span>Quando não achar nada que combine</span><select data-bind="missing_action">${[['prompt', 'Deixar o prompt pronto (grátis)'], ['best', 'Usar a melhor disponível (nota 40+)'], ['flow_image', 'Gerar imagem no Flow automaticamente'], ['flow_video', 'Gerar vídeo no Flow automaticamente']].map(([v, l]) => `<option value="${v}" ${(cfg.missing_action || 'prompt') === v ? 'selected' : ''}>${l}</option>`).join('')}</select><small>A geração automática usa o Flow Agent (aba Flow AI) e consome créditos da sua conta Flow.</small></label>
         ${slider(ctx, 'max_generations', 'Máximo de gerações no Flow por execução', 0, 100, 1, 'int', 'Trava para não gastar todos os créditos de uma vez.')}
         <label class="field"><span>YouTube, quando os bancos não resolvem</span><select data-bind="youtube_mode">${[['suggest', 'Achar o trecho e esperar minha confirmação'], ['cc_auto', 'Importar sozinho só Creative Commons'], ['off', 'Não procurar no YouTube']].map(([v, l]) => `<option value="${v}" ${(cfg.youtube_mode || 'suggest') === v ? 'selected' : ''}>${l}</option>`).join('')}</select><small>Precisa da fonte YouTube marcada acima. A IA assiste ao vídeo e marca o segundo certo. Confira a licença antes de publicar.</small></label>
+        <div>${toggle(ctx, 'use_library', 'Reaproveitar a biblioteca do canal', 'Antes dos bancos, procura mídia que você já aprovou em vídeos anteriores. Economiza IA e download.')}</div>
+        <div>${toggle(ctx, 'anti_repeat', 'Não repetir mídia de vídeos recentes', 'A mídia dos últimos vídeos vai para o fim da fila de escolha.')}</div>
+        <div>${toggle(ctx, 'quality_filter', 'Filtro de qualidade técnica', 'Descarta marca d\'água, logotipo, resolução baixa e formato errado antes de gastar a IA.')}</div>
+        <label class="field"><span>Estilo visual fixo dos prompts gerados</span><input type="text" data-bind="visual_style" maxlength="200" placeholder="ex.: 1970s documentary film, grainy 16mm" value="${esc(cfg.visual_style || '')}"><small>Entra em todo prompt de imagem/vídeo para a série parecer uma coisa só. Vazio = a IA sugere um estilo pelo roteiro.</small></label>
+        <label class="field"><span>Personagem fixo (opcional)</span><input type="text" data-bind="visual_character" maxlength="260" placeholder="ex.: a bearded old fisherman in a yellow raincoat" value="${esc(cfg.visual_character || '')}"><small>Descrição repetida em toda cena gerada, para o personagem não mudar de rosto.</small></label>
       </div>
     </div>`;
 
@@ -1120,7 +1125,7 @@ $('#projectList').addEventListener('click', async e => {
   const open = e.target.closest('[data-open]'); if (open) openProject(open.dataset.open);
 });
 
-const VIEW_ID = { create: 'viewCreate', projects: 'viewProjects', project: 'viewProject', flow: 'viewFlow', groq: 'viewGroq', keys: 'viewKeys', 'skills-video': 'viewSkillsVideo', 'media-library': 'viewMediaLibrary' };
+const VIEW_ID = { create: 'viewCreate', projects: 'viewProjects', project: 'viewProject', flow: 'viewFlow', groq: 'viewGroq', keys: 'viewKeys', 'skills-video': 'viewSkillsVideo', 'media-library': 'viewMediaLibrary', 'channel-library': 'viewChannelLibrary' };
 function showView(name) {
   Object.keys(VIEW_ID).forEach(v => {
     const el = $('#' + VIEW_ID[v]);
@@ -1820,11 +1825,6 @@ function capBox(p) {
   else body = `<p>Gera uma pasta de rascunho com as cenas na timeline, a narração, a música e as legendas, para você refinar no CapCut.</p><button class="btn" data-cap="go">${ic('box')} Gerar projeto do CapCut</button>`;
   return `<div class="cap-box"><h4>${ic('scissors')} Importar no CapCut</h4>${body}</div>`;
 }
-function credits(p) {
-  const lines = [];
-  (p.scenes || []).forEach((s, i) => { const o = (s.options || [])[s.selected || 0]; if (o && o.provider !== 'Meu arquivo') lines.push(`Cena ${i + 1}: ${o.provider} · ${o.photographer || ''}${o.license ? ' · ' + o.license : ''}${o.source_url ? ' · ' + o.source_url : ''}`); });
-  return lines.join('\n');
-}
 function renderAction(p) {
   const act = $('#actionCard'), res = $('#resultCard'), st = p.status;
   act.hidden = true; res.hidden = true;
@@ -1832,8 +1832,7 @@ function renderAction(p) {
   const hasMedia = (p.scenes || []).some(s => (s.options || []).length);
   if (st === 'complete') {
     res.hidden = false;
-    const cr = credits(p);
-    res.innerHTML = `<div class="result-grid"><div><video controls preload="metadata" src="/api/projects/${p.id}/video?v=${encodeURIComponent(p.updated_at || '')}"></video><div class="row" style="margin-top:14px"><a class="btn primary" href="/api/projects/${p.id}/download">${ic('download')} Baixar MP4</a><button class="btn ghost" data-act="rerender">${ic('refresh')} Montar de novo</button>${changed ? '<span class="warn-text">Você mudou algo depois desta montagem.</span>' : ''}</div></div><div class="cap">${capBox(p)}</div></div>${cr ? `<details class="fold" style="margin-top:16px"><summary>${ic('file')} Créditos e licenças das mídias usadas <small>Confira antes de publicar</small></summary><div class="fold-body"><pre style="white-space:pre-wrap;font:12px/1.6 var(--mono);color:#aebbd4;margin:0 0 12px">${esc(cr)}</pre><button class="btn ghost small" data-act="copy-credits">${ic('copy')} Copiar créditos</button></div></details>` : ''}`;
+    res.innerHTML = `<div class="result-grid"><div><video controls preload="metadata" src="/api/projects/${p.id}/video?v=${encodeURIComponent(p.updated_at || '')}"></video><div class="row" style="margin-top:14px"><a class="btn primary" href="/api/projects/${p.id}/download">${ic('download')} Baixar MP4</a><button class="btn ghost" data-act="rerender">${ic('refresh')} Montar de novo</button>${changed ? '<span class="warn-text">Você mudou algo depois desta montagem.</span>' : ''}</div></div><div class="cap">${capBox(p)}</div></div><details class="fold" id="creditsFold" style="margin-top:16px"><summary>${ic('file')} Créditos e licenças das mídias usadas <small>Texto pronto para a descrição do YouTube</small></summary><div class="fold-body" id="creditsBody"><button class="btn ghost small" data-act="load-credits">${ic('file')} Carregar créditos</button></div></details>`;
     return;
   }
   if (st === 'ready') {
@@ -1930,7 +1929,8 @@ $('#viewProject').addEventListener('click', async e => {
         document.body.removeChild(a);
       } catch (err) { toast(err.message); } finally { btn.disabled = false; btn.innerHTML = old; }
     }
-    else if (b.dataset.act === 'copy-credits') { await navigator.clipboard.writeText(credits(S.project)); toast('Créditos copiados.'); }
+    else if (b.dataset.act === 'copy-credits') { await navigator.clipboard.writeText(S.creditsText || ''); toast('Créditos copiados.'); }
+    else if (b.dataset.act === 'load-credits') { await loadCredits(); }
   } catch (err) { toast(err.message); }
 });
 $('#cancelJob').onclick = async () => { try { await api(`/api/projects/${S.projectId}/cancel`, { method: 'POST' }); toast('Cancelando…'); } catch (e) { toast(e.message); } };

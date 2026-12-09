@@ -12,6 +12,8 @@ from urllib.parse import urlparse
 
 import requests
 
+import framing
+import media_quality
 import styles
 import project_config
 from scenes import parse_srt
@@ -166,6 +168,14 @@ def _limit_video_duration(path: Path, folder: Path, max_seconds: int = 10) -> Pa
         raise RuntimeError(f"Não foi possível limitar o vídeo a {limit} segundos: {str(exc)[:180]}")
 
 
+def _focus_for(option: dict[str, Any], path: Path, kind: str, info: dict[str, Any], target: tuple[int, int]) -> tuple[float, float] | None:
+    """Ponto do assunto principal, só quando o recorte para o formato do vídeo descarta bastante do quadro."""
+    if not framing.crop_matters(int(info.get("width") or 0), int(info.get("height") or 0), target[0], target[1]):
+        return None
+    point = framing.clamp_focus(option.get("focus")) if option.get("focus") else None
+    return point or framing.local_focus(path, kind, float(info.get("duration") or 0))
+
+
 def ensure_media(pid: str, T: Tracker, p0: int | None = 2, p1: int | None = 22) -> dict[str, dict[str, Any]]:
     """Baixa (ou reaproveita) a mídia escolhida de cada cena. Se uma falhar, tenta as outras opções."""
     state = read_state(pid)
@@ -176,6 +186,7 @@ def ensure_media(pid: str, T: Tracker, p0: int | None = 2, p1: int | None = 22) 
              log=f"Baixando mídia de {len(scenes)} cenas (clipes já baixados são reaproveitados).")
 
     max_video_seconds = max(1, min(10, int((state.get("settings") or {}).get("max_video_seconds", 10))))
+    target = media_quality.target_size(state.get("settings") or {})
 
     def work(idx: int, scene: dict[str, Any]):
         options = scene.get("options", [])
@@ -193,7 +204,9 @@ def ensure_media(pid: str, T: Tracker, p0: int | None = 2, p1: int | None = 22) 
                 info = probe_media(path)
                 if not info["has_video"]:
                     raise RuntimeError("arquivo sem imagem")
-                return idx, {"path": path, "media_type": options[i].get("media_type", "video"), "option_index": i, "info": info, "fallback": attempt > 0}
+                kind = options[i].get("media_type", "video")
+                return idx, {"path": path, "media_type": kind, "option_index": i, "info": info, "fallback": attempt > 0,
+                             "focus": _focus_for(options[i], path, kind, info, target)}
             except Exception as exc:
                 T.log(f"Cena {idx + 1}: falha ao baixar de {options[i].get('provider', 'banco')} ({str(exc)[:110]}).", "warn", stage="download")
         return idx, None
@@ -220,8 +233,12 @@ def ensure_media(pid: str, T: Tracker, p0: int | None = 2, p1: int | None = 22) 
                 sc["media_file"] = str(res["path"].relative_to(folder))
                 sc["media_type"] = res["media_type"]
                 sc["media_info"] = {k: res["info"][k] for k in ("duration", "width", "height")}
+                sc["media_option"] = res["option_index"]
+                sc["media_focus"] = list(res["focus"]) if res.get("focus") else None
             else:
                 sc["media_file"] = None
+                sc.pop("media_option", None)
+                sc.pop("media_focus", None)
     patch_state(pid, save)
     suffix = f" ({len(missing)} cenas ficarão com fundo liso)" if missing else ""
     T.update(stage="download", status="done", detail=f"{len(results)} de {len(scenes)} cenas com mídia{suffix}", log=f"Mídia pronta: {len(results)} de {len(scenes)} cenas{suffix}.", level="warn" if missing else "info")
@@ -426,7 +443,8 @@ def render_project(pid: str) -> None:
             out_args = ["-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p", "-r", str(FPS), "-video_track_timescale", "12288", str(segment)]
             if info:
                 is_image = info["media_type"] == "image" or (info["info"]["duration"] <= 0.1)
-                vf, needs_loop = styles.segment_filter(style, width, height, FPS, active_frames, idx, is_image=is_image, first=idx == 0, last=idx == len(scenes) - 1, ratio=ratio)
+                vf, needs_loop = styles.segment_filter(style, width, height, FPS, active_frames, idx, is_image=is_image, first=idx == 0, last=idx == len(scenes) - 1, ratio=ratio,
+                                                       focus=tuple(info["focus"]) if info.get("focus") else None)
                 if gap_frames:
                     vf = f"{vf},trim=end_frame={active_frames},tpad=stop_mode=clone:stop_duration={gap_frames / FPS:.3f}"
                 if is_image:
@@ -549,6 +567,7 @@ def render_project(pid: str) -> None:
             except Exception as exc:
                 T.update(stage="capcut", status="failed", detail=str(exc)[:200], log=f"Não consegui montar o projeto do CapCut: {exc}", level="error")
             T.update(overall=100)
+        _after_render(pid, T)
         T.log("Tudo pronto.", stage="finish")
     except Cancelled:
         def back(s: dict[str, Any]) -> None:
@@ -565,6 +584,26 @@ def render_project(pid: str) -> None:
         _fail(T, "O servidor demorou demais para concluir. Tente 720p ou um vídeo menor.")
     except Exception as exc:
         _fail(T, str(exc))
+
+
+def _after_render(pid: str, T: Tracker) -> None:
+    """Depois do MP4 pronto: créditos para a descrição e mídia aprovada guardada na biblioteca do canal.
+
+    Qualquer falha aqui só vira aviso: o vídeo já está pronto e não pode ser perdido por causa disso."""
+    try:
+        import credits
+        name = credits.write_file(pid)
+        T.log(f"Créditos e licenças salvos em {name} (botão «Créditos» do projeto).", stage="finish")
+    except Exception as exc:
+        T.log(f"Não consegui gerar os créditos: {str(exc)[:140]}", "warn", stage="finish")
+    try:
+        import channel_library
+        state = read_state(pid)
+        if (state.get("settings") or {}).get("use_library", True):
+            saved = channel_library.save_project(pid, state)
+            T.log(f"{saved} mídias guardadas na biblioteca do canal para os próximos vídeos.", stage="finish")
+    except Exception as exc:
+        T.log(f"Não consegui guardar na biblioteca do canal: {str(exc)[:140]}", "warn", stage="finish")
 
 
 def _fail(T: Tracker, message: str) -> None:
